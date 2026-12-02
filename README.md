@@ -9,8 +9,6 @@ sessions. Your tasks and session history live as plain Markdown files in a
 folder you choose — which can be an [Obsidian](https://obsidian.md) vault — so
 your data stays yours, readable, and portable.
 
-![The Focus Tracker task list: tasks grouped by project, with status groups, subtasks and priority, effort, deadline and category chips](docs/images/02-task-list.png)
-
 ## Requirements
 
 macOS 14 (Sonoma) or later, on an Apple Silicon or Intel Mac (a universal app).
@@ -57,11 +55,15 @@ These directions are documentation, not a claim that every OS flow was tested.
 If you installed a version older than 2.0.3, use **Download for Mac** above to
 upgrade once. Quit Focus Tracker and replace the copy in Applications.
 
-Open **Focus Tracker → Software Updates** to check manually or change your
-preferences. Automatic checks are on by default. Automatic installation is
-off until you enable it. A prepared update normally installs when you quit.
-Turning off automatic installation applies to future downloads. An update
-that is already prepared may still install when you quit.
+Open **Focus Tracker → Software Updates** in the macOS menu bar.
+
+- **Check for Updates…** checks the public GitHub release immediately, even
+  when automatic checks are off.
+- **Automatically Check for Updates** is on by default. Turning it off also
+  turns off automatic installation for future downloads.
+- **Automatically Install Updates** is off by default. If you enable it, a
+  prepared update normally installs when you quit. An update already prepared
+  may still install after you turn this setting off.
 
 ## First run
 
@@ -76,40 +78,59 @@ to use a folder you already have (such as an Obsidian vault).
   are missing it asks first: **Scaffold missing folders** or **Cancel**.
 - **Later:** **Vault → Change Vault…** (⌘⇧V); not during a session or break.
 
-## Tasks and subtasks
+## Task workspace
 
-The main window groups tasks by project. Top right: **New Task** (⌘N), **Start
-Session**, **Edit** (⌘E, needs a selected row) and **Show completed/dropped**
-(Done and Dropped tasks stay hidden until you click it; not remembered).
+**All Tasks** shows your whole vault. Use the sidebar to focus on a Space or
+Project. The **Display** menu switches between **List** and **Board**, sets
+the default layout, and lets you show completed and dropped items. Use
+**Search tasks** and **Filter** to narrow the current view.
 
-![The Edit Task window with every field filled in: title, categories, status, project, priority, effort, deadline and notes, with Cancel and Save Changes buttons](docs/images/04-task-form.png)
+### Tasks and subtasks
 
-- **Add or edit:** **New Task**, or select a row and **Edit** (or right-click →
-  **Edit Task…**): Title, Categories, Status, Project, Priority, Effort,
-  Deadline, Notes; then **Create Task** / **Save Changes**, or **Cancel**.
-- **Subtasks:** right-click a task → **Add Subtask…**.
-- **Status:** To Do, In Progress, Blocked, Dropped or Done, set with the
-  **Status** menu. **Completed task?** → **Yes** at session end marks it Done.
-- **Order:** drag a row, or right-click → **Move Up** / **Move Down**.
-- **Delete:** right-click → **Delete Task…** (or the hover trash can) removes the
-  task's file and subtasks **permanently — there is no Trash**; `Logs/` is
-  untouched. The confirmation's "Deleted tasks stay recoverable in your GitHub
-  backup." holds only if backup was on and had pushed (see below); otherwise
-  only your own backups (such as Time Machine) can help.
+- Use **New Task** to create a task. Open an existing task and choose **Edit**
+  to change its fields or Markdown description. Use **Add Subtask** in the
+  detail view or **Add Subtask…** from the context menu.
+- Use **Complete Task…** from the context menu to record a completion date.
+  For a completed item, use **Edit Completion Date…** to correct it. If a
+  completed item predates this feature, its completion time may be blank.
+- In **Display → Order siblings**, choose **Manual** to arrange items
+  yourself. Use drag and drop where available or **Move Up** and **Move Down**
+  from the context menu.
+- **Delete Selected Item…** in the **Tasks** menu permanently removes the
+  selected task or subtask and its descendants. Recover a deleted item from
+  a backup if it was saved there before deletion.
+- Open **Focus Tracker → Keyboard Shortcuts…** to see or change shortcuts.
 
-## Projects
+### Spaces and Projects
 
-A project is just a name on a task. Right-click the project name →
-**Rename Project…** (not offered for **No Project**), type the new name in
-"Project Name" and click **Rename**; it is rewritten into every task of that
-project. Projects are in name order, **No Project** last.
+Use **Manage → New Space** or **New Project** to organize tasks. A Space can
+contain projects and tasks. Open a top-level task and choose **Move Task**
+to move the whole task tree. Use **Manage → Edit Page** to edit a Space or
+Project's Markdown page.
+
+If you want the folder structure in Obsidian to match the workspace, open
+**Manage → Preview Vault Folders** and review the proposed paths and links
+before applying them.
+
+<details>
+<summary>Task workspace in v1</summary>
+
+![The v1 task list grouped by project](docs/images/02-task-list.png)
+
+![The v1 task editor in a separate window](docs/images/04-task-form.png)
+
+</details>
 
 ## Focus sessions
 
-Click **Start Session**, or right-click a To Do or In Progress task → **Start
-Session…**. Choose **Pick a task** (search "Search tasks…") or **New ad-hoc
-task** (a title and a category), keep "Duration (min):" at 25 or change it, and
-click **Start**.
+Click **Start Session** to pick a task or create an ad-hoc task. For an
+eligible task, open its detail view and choose **Start Focus**. Set a duration
+and click **Start**.
+
+To record work that already happened, select a task or subtask and choose
+**Session → Log Past Session…**. Enter the start and finish times, choose
+whether you completed the task, add focus and energy ratings, and click
+**Save Session**. Notes are optional.
 
 ### The timer
 
@@ -143,7 +164,8 @@ go into that day's file in `Logs/`.
 After saving, "Session logged" / "What's next?": **Start Next Session**,
 **Take Break** (the "Break: 5 min" stepper sets 1–60 minutes) or **Back to
 Tasks**. The break screen has **Mini** and **End break early**; a finished break
-says "Break finished — head back when you're ready." It is logged when it ends.
+repeats an alarm until you choose **Stop alarm**. The break is logged when
+you end it or acknowledge the alarm.
 
 ## If the app closes during a session
 
@@ -154,17 +176,17 @@ permanent. **Breaks are not recovered:** quitting during a break loses it.
 
 ## Where your data lives
 
-Plain Markdown files in your vault: `Tasks/` (one file per task, subtasks inside
-their parent) and `Logs/YYYY-MM-DD.md` (sessions and breaks, one file per day).
-Your other notes are never touched. Markdown drafts you drop in an `Inbox/`
-folder become tasks (their text is kept in the task's file); each draft is
-removed once imported. The folder is read when the app opens (and when you
-switch vaults), so edits made elsewhere show up after you reopen it; a task
-changed on disk after it was loaded is not overwritten (saving it is refused).
+Task files live under `Tasks/`, with subtasks inside their parent's Markdown
+file. Space and Project settings and pages also live under `Tasks/`. Sessions
+and breaks live in `Logs/YYYY-MM-DD.md`, one file per day. Your other notes are
+left alone. Markdown drafts in `Inbox/` become tasks when the app opens, and
+each draft is removed after import. Reopen the app to see edits made elsewhere.
+If a task changed on disk after it was loaded, Focus Tracker asks you to reload
+before saving over it.
 
-No telemetry, no analytics, and no networking by the app itself. The only outside
-programs it runs are `git` (only for the optional backup below) and, if you use
-AeroSpace, its command-line tool (see [DEVELOPMENT.md](DEVELOPMENT.md)).
+Focus Tracker collects no telemetry or analytics. Software Updates contacts
+the public GitHub release to check for and download new versions. Your vault
+is sent to GitHub only if you configure the optional backup below.
 
 ## Optional: back up your vault to GitHub
 

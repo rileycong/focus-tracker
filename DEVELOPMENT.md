@@ -8,8 +8,8 @@ need.
 
 ## Build from source
 
-Requirements: macOS 14 or later and Xcode with Swift 6 (verified with
-Xcode 27.1; no older minimum has been tested).
+Use macOS 14 or later and Xcode with Swift 6. The v2.0.3 release was built with
+Xcode 27.2.
 
 ```sh
 brew install xcodegen
@@ -33,8 +33,9 @@ xcodebuild -project FocusTracker.xcodeproj -scheme FocusTracker \
 - Ad-hoc code signing is intentional (`CODE_SIGN_IDENTITY: "-"`): you do not
   need an Apple Developer account or a team to build and run it. Please do not
   add a team.
-- The test run launches the app and touches its saved settings (the
-  `com.chauanhcong.FocusTracker` defaults domain), so quit Focus Tracker first.
+- Hosted tests use the app's settings domain. Run them in a separate macOS
+  account where Focus Tracker has no personal vault configured. Quit any
+  running copy in that account first.
 - Run one `xcodebuild` at a time: concurrent runs race on the shared
   DerivedData folder.
 
@@ -71,9 +72,10 @@ fixtures/                    fictional vaults the tests use
 scripts/generate-icon.swift  regenerates the app icon
 ```
 
-- **Dependencies.** [Yams](https://github.com/jpsim/Yams) (YAML front matter,
-  via Swift Package Manager) and the local `SyncCore` package. Please do not add
-  new dependencies without discussion first.
+- **Dependencies.** [Yams](https://github.com/jpsim/Yams) reads YAML front
+  matter, the local `SyncCore` package handles optional Git sync, and
+  [Sparkle](https://sparkle-project.org/) checks for and installs app updates.
+  Discuss new dependencies before adding them.
 - **SyncCore** holds `GitRunner`, `SyncCoordinator`, `SyncPlan`, `SyncHealth`
   and `SyncCycleError`. Its tests are the `SyncCoreTests` target, which the same
   `FocusTracker` scheme runs.
@@ -89,17 +91,20 @@ Everything is ordinary Markdown with YAML front matter. The app reads and writes
 exactly two folders in the vault, `Tasks/` and `Logs/` (and removes `Inbox/`
 drafts it has imported). It never touches anything else in the vault.
 
-- **Tasks.** `Tasks/<title>.md`, one file per top-level task. Subtasks live
-  inside the parent's file, nested to any depth.
+- **Tasks.** Each top-level task has its own Markdown file under `Tasks/`.
+  Organized vaults can place tasks in `Tasks/<Space>/Tasks/` or
+  `Tasks/<Space>/<Project>/Tasks/`. Subtasks live inside the parent's file.
   - The file name is the title: case and spaces are kept; `/`, `:` and control
     characters become `-`; trailing dots and spaces are trimmed; a name already
     taken gets `-2`, `-3` and so on. Editing a title does **not** rename the
     file.
   - Front-matter keys: `id`, `title`, `status`, `categories`, `project`,
-    `priority`, `effort`, `deadline` (`YYYY-MM-DD`), `notes`, `order` and
-    `subtasks`. The Markdown body below the front matter is preserved
-    byte-for-byte.
-  - Tasks without an `order` sort last, by file name.
+    `priority`, `effort`, `deadline` (`YYYY-MM-DD`), `completed_at`,
+    `notes`, `order` and `subtasks`. Task descriptions live in the Markdown
+    body. Subtask descriptions use sections keyed by their UUIDs.
+- **Workspace.** `Tasks/focus-hierarchy.yaml` stores Spaces, Projects,
+  task placements and manual top-level ordering. Space and Project pages
+  can live alongside their task folders under `Tasks/`.
 - **Logs.** `Logs/YYYY-MM-DD.md` is named for the local calendar day on which a
   session or break ended, and holds `sessions:` and `breaks:`. The invariant for
   a session is `ended_at − started_at == focused + paused`, at minute
@@ -110,8 +115,7 @@ drafts it has imported). It never touches anything else in the vault.
   kept as the Markdown body of the task file, below the front matter, and
   `notes` stays empty; the draft is removed after the import. A draft that is
   not UTF-8 text or is larger than 1 MiB stays where it is and is counted as a
-  problem. Drafts are imported at launch and by
-  **Import Inbox Drafts (N)** in the Vault menu.
+  problem. Drafts are imported when the vault opens.
 - **Identity.** Every task and subtask has a UUID `id`; references are by id,
   never by title.
 - **Writes are atomic.** Each file is written to a temporary file in the same
@@ -201,8 +205,12 @@ is no Apple Developer certificate and it is not notarized), and packaged with
 `hdiutil` as a compressed disk image with an Applications shortcut. A SHA-256
 file is published beside each name of the identical disk image.
 
-- The version is `MARKETING_VERSION` in `project.yml`, the single source of
-  truth.
+- `MARKETING_VERSION` in `project.yml` is the user-facing version.
+  `CURRENT_PROJECT_VERSION` is the increasing build number Sparkle compares.
+- GitHub's latest stable release provides a signed `appcast.xml`. It points
+  to the versioned DMG on that release. Sparkle verifies both the feed and the
+  archive using the public key embedded in the app. The SHA-256 sidecars are
+  available for people verifying a manual download.
 - The app icon is generated by `scripts/generate-icon.swift`.
 - Because the app is not notarized, first-launch approval (possibly again after
   updates) is needed; see
