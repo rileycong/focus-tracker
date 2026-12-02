@@ -249,6 +249,36 @@ final class SyncSettingsTests: XCTestCase {
             "That doesn't look like a GitHub link")
     }
 
+    func testApplyingSyncSettingsValidatesBeforePersistingEitherValue() async throws {
+        let directories = try makePlainVaultDirectory()
+        let made = try makeModel(
+            vaultRoot: directories.root,
+            persistenceDirectory: directories.persistence,
+            syncEnabled: false,
+            presetRemote: nil)
+        let model = made.model
+        let validURL = "https://github.com/example-user/example-vault"
+
+        for invalid in ["", "not a GitHub link"] {
+            let applied = await model.applySyncSettings(enabled: true, remoteDraft: invalid)
+            XCTAssertFalse(applied)
+            XCTAssertFalse(made.settings.vaultSyncEnabled)
+            XCTAssertNil(made.settings.vaultSyncRemote)
+        }
+
+        let enabled = await model.applySyncSettings(enabled: true, remoteDraft: validURL)
+        XCTAssertTrue(enabled)
+        XCTAssertTrue(made.settings.vaultSyncEnabled)
+        XCTAssertEqual(made.settings.vaultSyncRemote, "git@github.com:example-user/example-vault.git")
+        XCTAssertEqual(model.syncHealth, .unavailable(reason: "the vault is not a git repository"))
+
+        let disabled = await model.applySyncSettings(enabled: false, remoteDraft: validURL)
+        XCTAssertTrue(disabled)
+        XCTAssertFalse(made.settings.vaultSyncEnabled)
+        XCTAssertEqual(made.settings.vaultSyncRemote, "git@github.com:example-user/example-vault.git")
+        XCTAssertEqual(model.syncHealth, .disabled)
+    }
+
     func testSetSyncRemotePersistsOnlyNormalizedSSHAndKeepsLastGoodValue()
         async throws
     {

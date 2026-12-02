@@ -25,18 +25,15 @@ import SwiftUI
 /// When the countdown hits 0 the ring completes (full "done" color) and an
 /// IN-APP notification banner appears — keyed off the model's observable
 /// `isBreakExpired` state, re-read on every tick. NOT a system notification
-/// (no `UNUserNotificationCenter`). Engineer's choice (documented): a
-/// persistent banner under the ring with no sound and NO auto-dismiss. Issue
-/// #38 preserves that path when focused. When unfocused, the view's ~1 s
-/// watcher asks the model to start the shared #33 controller; the same subtle
-/// shake as the focus timer accompanies its beeps until focus-back, when the
-/// model ends/logs at the expiry instant and routes to `.sessionStart`.
+/// (no `UNUserNotificationCenter`). #60: the ~1 s watcher starts media pulses
+/// and shared shake regardless of focus, until explicit acknowledgment.
+/// Focus-back and presentation changes never end/log/route a break.
 ///
 /// # Controls (issue #23 criteria 14/16; post-expiry label amended by #42;
 /// collapse added by #43)
 /// While the break runs: **End break early** (`endEarlyLabel`) — ends the
 /// break now and logs the actual timed duration (§14.4). After expiry the
-/// same control becomes **Start next session** (`postExpiryLabel`) — the
+/// same control becomes **Stop alarm** (`postExpiryLabel`, #60) — the
 /// break ends and logs at that acknowledgment and the flow routes to the
 /// `.sessionStart` phase, so the session-start sheet opens directly with
 /// the last session's target pre-selected (#34; the label used to read
@@ -59,59 +56,55 @@ struct BreakView: View {
     /// `endBreak()` path.
     let model: AppModel
 
-    @State private var shakeOffset: CGFloat = 0
-    private static let shakeAmplitude: CGFloat = 4
-
     /// The end-control's label while the break is still running (issue
     /// #42: hoisted from the inline literal to a testable constant; the
     /// wording is unchanged — ends now, logs the actual timed duration).
     static let endEarlyLabel = "End break early"
 
-    /// The end-control's label after expiry (issue #42): "Start next
-    /// session" — matching where the control has actually routed since
-    /// #34 (the `.sessionStart` sheet, with the last session's target
-    /// pre-selected), replacing the stale "Back to tasks" that described
-    /// the pre-#34 `.tasksView` exit. Routing is unchanged.
-    static let postExpiryLabel = "Start next session"
+    /// #60 explicit acknowledgment, retaining #34/#42 picker routing.
+    static let postExpiryLabel = "Stop alarm"
+    static let acknowledgmentHint = "End the break and open the next-session picker."
+
+    private func endBreak() {
+        Task { await model.endBreak() }
+    }
+
+    private var keyboardActions: [AppKeyboardCommand: () -> Void] {
+        guard case .breakActive = model.appPhase else { return [:] }
+        return [.endSessionOrBreak: endBreak,
+            .toggleMini: model.collapseToMiniBreak]
+    }
 
     var body: some View {
         GeometryReader { geometry in
-            // Same pinned sizing shape as TimerView: diameter ≈ min(w, h) * 0.6.
-            let diameter = min(geometry.size.width, geometry.size.height) * 0.6
-            VStack(spacing: DesignTokens.spacingL) {
-                Text("Break")
-                    .font(DesignTokens.titleFont)
-                    .foregroundStyle(.secondary)
-                TimelineView(.periodic(from: .now, by: 1)) { _ in
-                    // Ring + banner + control all re-derive on every ~1 s
-                    // tick: the control's label swaps at expiry and the
-                    // banner appears exactly when the observable
-                    // `isBreakExpired` flips true.
-                    VStack(spacing: DesignTokens.spacingL) {
-                        ringBlock(diameter: diameter)
-                        if model.isBreakExpired {
+            let diameter = SessionRingLayout.diameter(for: geometry.size)
+            ScrollView {
+                VStack(spacing: 0) {
+                    Text("Break")
+                        .font(DesignTokens.sessionTitleFont)
+                        .accessibilityAddTraits(.isHeader)
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        VStack(spacing: 0) {
+                            ringBlock(diameter: diameter)
+                                .padding(.top, 16)
                             expiryBanner
-                                .transition(.opacity.animation(DesignTokens.stateAnimation))
+                                .opacity(model.isBreakExpired ? 1 : 0)
+                                .accessibilityHidden(!model.isBreakExpired)
+                                .padding(.top, 10)
+                            controls
+                                .padding(.top, 14)
                         }
-                        controls
                     }
                 }
+                .frame(maxWidth: 560)
+                .padding(.horizontal, DesignTokens.spacingL)
+                .padding(.vertical, DesignTokens.spacingM)
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .offset(x: shakeOffset)
-            .onChange(of: model.isExpiryAlarmActive) { _, alarming in
-                if alarming {
-                    withAnimation(
-                        .easeInOut(duration: 0.09).repeatForever(autoreverses: true)
-                    ) {
-                        shakeOffset = Self.shakeAmplitude
-                    }
-                } else {
-                    withAnimation(.easeInOut(duration: 0.2)) { shakeOffset = 0 }
-                }
-            }
+            .expiryAlarmShake(isActive: model.isExpiryAlarmActive)
         }
         .background(DesignTokens.background)
+        .focusedSceneValue(\.appKeyboardActions, keyboardActions)
         .task {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
@@ -131,7 +124,7 @@ struct BreakView: View {
         ZStack {
             // Track.
             Circle()
-                .stroke(DesignTokens.divider, lineWidth: DesignTokens.ringLineWidth)
+                .strokeBorder(DesignTokens.divider, lineWidth: SessionRingLayout.lineWidth)
             // Remaining arc: from the clamped progress offset to 1 — the
             // ring shrinks as time passes. At expiry the geometry swaps to
             // the FULL circle (0→1) via the pure, regression-tested
@@ -141,30 +134,28 @@ struct BreakView: View {
                 .trim(from: arc.from, to: arc.to)
                 .stroke(
                     expired
-                        ? DesignTokens.statusColor(.done)
-                        : DesignTokens.statusColor(.inProgress),
+                        ? DesignTokens.workspaceStatus(.done).tint
+                        : DesignTokens.workspaceStatus(.inProgress).tint,
                     style: StrokeStyle(
-                        lineWidth: DesignTokens.ringLineWidth, lineCap: .round))
+                        lineWidth: SessionRingLayout.lineWidth, lineCap: .round))
                 .rotationEffect(.degrees(-90))
+                .padding(SessionRingLayout.lineWidth / 2)
                 .animation(DesignTokens.ringTickAnimation, value: arc)
             Text(TimerDisplay.countdownText(remainingSeconds: remaining))
-                .font(.system(
-                    size: diameter * 0.18, weight: .thin, design: .monospaced))
-                .monospacedDigit()
+                .font(DesignTokens.sessionCountdownFont(diameter * 0.19))
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+                .foregroundStyle(expired ? DesignTokens.workspaceStatus(.done).tint : Color.primary)
         }
         .frame(width: diameter, height: diameter)
     }
 
     /// The in-app break-finished notification (criterion 15): a persistent
-    /// banner for focused expiry — no sound or auto-dismiss on that path.
+    /// banner retained alongside the #60 repeating alarm in the full view.
     private var expiryBanner: some View {
         Text("Break finished — head back when you're ready.")
-            .font(DesignTokens.statusGroupFont)
-            .foregroundStyle(DesignTokens.statusColor(.done))
-            .padding(.horizontal, DesignTokens.spacingM)
-            .padding(.vertical, DesignTokens.spacingS)
-            .background(DesignTokens.chipBackground)
-            .cornerRadius(DesignTokens.cornerRadius)
+            .font(WorkspaceTypography.font(13, emphasized: true))
+            .foregroundStyle(DesignTokens.workspaceStatus(.done).tint)
     }
 
     /// The controls row (issue #43): the collapse control — the focus
@@ -189,22 +180,24 @@ struct BreakView: View {
             .help("Collapse to the always-on-top mini break timer")
             endControl
         }
+        .controlSize(.regular)
+        .font(DesignTokens.sessionSupportingFont)
     }
 
     /// One control, two labels (criteria 14/16; #42 hoists them to the
     /// testable constants above): `endEarlyLabel` while the break runs —
     /// ends now and logs the ACTUAL timed duration; `postExpiryLabel`
-    /// after expiry — starts the next session: the break ends and logs at
+    /// after expiry — acknowledges the alarm: the break ends and logs at
     /// that acknowledgment (the post-expiry duration is the configured
     /// one, the engine clamps) and the flow routes to the `.sessionStart`
     /// sheet (#34; routing unchanged by the #42 rename). In compact mode
     /// the SAME control and labels render in `MiniBreakView` (issue #43).
     private var endControl: some View {
-        Button {
-            Task { await model.endBreak() }
-        } label: {
+        Button(action: endBreak) {
             Text(model.isBreakExpired ? Self.postExpiryLabel : Self.endEarlyLabel)
         }
         .buttonStyle(.bordered)
+        .help(Self.acknowledgmentHint)
+        .accessibilityHint(Self.acknowledgmentHint)
     }
 }

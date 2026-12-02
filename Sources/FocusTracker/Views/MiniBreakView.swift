@@ -6,10 +6,10 @@ import SwiftUI
 /// pure SwiftUI. The presentation controller is reused UNCHANGED (it is
 /// content-agnostic); only the shell's break-aware resolution is new.
 ///
-/// Shows EXACTLY the pinned #43 list: the **countdown** —
+/// Shows the Break label, the **countdown** —
 /// `TimerDisplay.countdownText` of `model.breakRemainingSeconds`,
-/// monospaced/thin — the **end control** with both #42 labels ("End break
-/// early" while running / "Start next session" after expiry — the same
+/// with tabular digits — the **end control** with both #42 labels ("End break
+/// early" while running / "Stop alarm" after expiry (#60) — the same
 /// `BreakView` constants, one source of truth), and the two restore
 /// affordances (the display area is click-to-restore, and the dedicated
 /// expand button — the `MiniTimerView` placement language).
@@ -24,7 +24,7 @@ import SwiftUI
 /// Reconciling the draft's "completed ring" with the pinned no-ring mini:
 /// the countdown renders `0:00` in the done color (`statusColor(.done)`,
 /// the same semantic the completed ring carries) and the control swaps to
-/// "Start next session". The completed ring and the in-app banner live on
+/// "Stop alarm". The completed ring and the in-app banner live on
 /// the full `BreakView` and re-surface on restore — both derive from
 /// `isBreakExpired` each tick, so nothing is lost, only compacted away.
 ///
@@ -47,10 +47,9 @@ import SwiftUI
 /// # Expiry watch (issue #43, the #33/`MiniTimerView` precedent)
 /// `BreakView`'s `.task` watch loop dies with the view on collapse, so this
 /// view runs its OWN ~1 s `evaluateBreakExpiry()` loop while it is the
-/// visible surface — unfocused expiry starts the shared #33 controller
-/// (beep + shake, the #39 seam below) until focus-back, when the model
-/// ends/logs at the expiry instant and routes to `.sessionStart`; focused
-/// expiry keeps the documented 0:00/label-swap path above. The model's
+/// visible surface — #60 starts the shared controller's explicit-ack policy
+/// (media beep + shake) whether focused or background. Only the end control
+/// ends/logs/routes; focus and restore do not. The model's
 /// `isBreakExpiryWatching` latch keeps a brief view-transition overlap
 /// double-fire-free.
 struct MiniBreakView: View {
@@ -64,6 +63,16 @@ struct MiniBreakView: View {
     /// default size so the first render is already correct.
     @State private var containerSize = MiniTimerWindowLayout.contentSize
 
+    private func endBreak() {
+        Task { await model.endBreak() }
+    }
+
+    private var keyboardActions: [AppKeyboardCommand: () -> Void] {
+        guard case .breakActive = model.appPhase else { return [:] }
+        return [.endSessionOrBreak: endBreak,
+            .toggleMini: restoreFullBreak]
+    }
+
     var body: some View {
         // One tick re-derives BOTH the countdown and the end control's
         // label/color — `isBreakExpired` is time-derived (non-reactive), so
@@ -71,19 +80,32 @@ struct MiniBreakView: View {
         // shape, not `MiniTimerView`'s display-area-only scope).
         TimelineView(.periodic(from: .now, by: 1)) { _ in
             VStack(spacing: DesignTokens.spacingS) {
-                countdownArea
+                Button(action: restoreFullBreak) {
+                    VStack(spacing: DesignTokens.spacingS) {
+                        Text("Break")
+                            .font(WorkspaceTypography.font(12, emphasized: true))
+                        countdownArea
+                    }
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("miniBreak.countdown")
+                .accessibilityHint("Switch to the full break view")
                 controls
             }
         }
-        .padding(DesignTokens.spacingM)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
         // Fill the resizable compact window (issue #28) — content centers
         // in the larger card at big sizes.
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // The #39 shared shake seam: the compact break visibly shakes for
-        // exactly as long as the expiry alarm runs (unfocused expiry).
+        // exactly as long as the expiry alarm runs, including on appearance.
         .expiryAlarmShake(isActive: model.isExpiryAlarmActive)
         .background(containerSizeProbe)
         .background(miniBackground)
+        .focusedSceneValue(\.appKeyboardActions, keyboardActions)
         .task {
             // The #43 expiry watch: the same ~1 s idempotent loop the full
             // `BreakView` runs, kept alive by THIS view while compact —
@@ -118,18 +140,13 @@ struct MiniBreakView: View {
     /// language): tapping it brings the full break screen back (the
     /// dedicated expand button below is the always-visible affordance).
     /// The control row is deliberately outside this gesture so the end
-    /// control's taps never restore. Countdown ONLY — no title, no ring,
-    /// no pause state (pinned #43 do-not-show list).
+    /// control's taps never restore.
     private var countdownArea: some View {
         let remaining = model.breakRemainingSeconds ?? 0
         let expired = model.isBreakExpired
         return Text(TimerDisplay.countdownText(remainingSeconds: remaining))
-            .font(.system(
-                size: MiniTimerWindowLayout.countdownFontSize(
-                    forContentSize: containerSize),
-                weight: .thin,
-                design: .monospaced))
-            .monospacedDigit()
+            .font(DesignTokens.sessionCountdownFont(MiniTimerWindowLayout.countdownFontSize(
+                    forContentSize: containerSize)))
             .lineLimit(1)
             // #28: the pure helper picks the size for the window; the scale
             // factor is the belt-and-braces guarantee that even an
@@ -139,10 +156,8 @@ struct MiniBreakView: View {
             // the done color — the same semantic the completed ring
             // carries on the full view, which re-surfaces on restore.
             .foregroundStyle(
-                expired ? DesignTokens.statusColor(.done) : .primary)
+                expired ? DesignTokens.workspaceStatus(.done).tint : .primary)
             .animation(DesignTokens.stateAnimation, value: expired)
-            .contentShape(Rectangle())
-            .onTapGesture(perform: restoreFullBreak)
     }
 
     /// The control row: the end control (both #42 labels — the SAME
@@ -150,13 +165,12 @@ struct MiniBreakView: View {
     /// restore affordance. NO pause control (a break cannot pause, #43).
     private var controls: some View {
         HStack(spacing: DesignTokens.spacingS) {
-            Button {
-                Task { await model.endBreak() }
-            } label: {
-                Text(
-                    model.isBreakExpired
-                        ? BreakView.postExpiryLabel : BreakView.endEarlyLabel)
+            Button(action: endBreak) {
+                Label(model.isBreakExpired ? BreakView.postExpiryLabel : BreakView.endEarlyLabel,
+                      systemImage: "stop.fill")
             }
+            .help(BreakView.acknowledgmentHint)
+            .accessibilityHint(BreakView.acknowledgmentHint)
             // Dedicated restore affordance (issue #43) alongside the
             // click-to-restore display area — the MiniTimerView language.
             Button {
@@ -166,7 +180,9 @@ struct MiniBreakView: View {
             }
             .help("Restore the full break screen")
         }
+        .buttonStyle(.bordered)
         .controlSize(.small)
+        .font(WorkspaceTypography.font(12))
     }
 
     /// The visible shape of the borderless compact window: a rounded dark
@@ -174,11 +190,11 @@ struct MiniBreakView: View {
     /// session timer uses, so the two compact surfaces read as one shape.
     private var miniBackground: some View {
         RoundedRectangle(cornerRadius: DesignTokens.panelCornerRadius, style: .continuous)
-            .fill(DesignTokens.background)
+            .fill(DesignTokens.workspaceSidebar)
             .overlay(
                 RoundedRectangle(
                     cornerRadius: DesignTokens.panelCornerRadius, style: .continuous)
-                    .strokeBorder(DesignTokens.divider, lineWidth: 1))
+                    .strokeBorder(.white.opacity(0.12), lineWidth: 1))
             .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
     }
 

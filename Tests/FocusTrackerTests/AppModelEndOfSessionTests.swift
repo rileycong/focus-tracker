@@ -222,6 +222,72 @@ final class AppModelEndOfSessionTests: XCTestCase {
 
     // MARK: - Confirm step (issue criteria 2–4)
 
+    func testCompletionTimestampIsTrueEndInstantNotSubmissionOrRoundedLogEnd() async throws {
+        let id = UUID()
+        try writeTaskFile("True completion instant", id: id, in: vaultURL)
+        let model = await makeConfiguredModel()
+        _ = try await startRunningSession(on: model, taskID: id)
+        clock.advance(by: 91.75)
+        let result = try model.endSession()
+        let submitted = result.endedAt.addingTimeInterval(7200)
+        let outcome = try await model.submitEndOfSession(makeForm(completed: .yes), now: submitted)
+        XCTAssertEqual(outcome, .success)
+        let saved = try await parseBackTask(id: id)
+        XCTAssertEqual(saved.completedAt, try CompletionInstant.validate(result.endedAt))
+        XCTAssertNotEqual(saved.completedAt, submitted)
+        let log = try await parseBackSession(result)
+        XCTAssertEqual(log.focusedDuration + log.pausedDuration, 2)
+    }
+
+    func testSessionNoPreservesCompletionMetadataAndAlreadyDoneYesDoesNotCorrect() async throws {
+        for choice in [EndOfSessionFormState.CompletedChoice.no, .yes] {
+            let id = UUID()
+            try writeTaskFile("Preserved completion \(choice)", id: id, in: vaultURL)
+            let model = await makeConfiguredModel()
+            let (result, _) = try await runSessionToEnd(on: model, taskID: id)
+            let historical = result.endedAt.addingTimeInterval(-86400)
+            _ = try await model.completeTask(id, at: historical, now: result.endedAt)
+            let outcome = try await model.submitEndOfSession(makeForm(completed: choice), now: result.endedAt)
+            XCTAssertEqual(outcome, .success)
+            let saved = try await parseBackTask(id: id)
+            XCTAssertEqual(saved.completedAt, historical)
+        }
+    }
+
+    func testFutureSessionCompletionIsHonestTypedPartialSuccessAndNeverReappends() async throws {
+        let id = UUID()
+        try writeTaskFile("Future completion refusal", id: id, in: vaultURL)
+        let model = await makeConfiguredModel()
+        let (result, _) = try await runSessionToEnd(on: model, taskID: id)
+        let capturedNow = result.endedAt.addingTimeInterval(-1)
+        let reason = CompletionInstant.ValidationError.future(field: "completed_at", value: result.endedAt, now: capturedNow)
+        let outcome = try await model.submitEndOfSession(makeForm(completed: .yes), now: capturedNow)
+        XCTAssertEqual(outcome, .completionFailedAfterLog(.invalidCompletionDate(reason: reason)))
+        let tree = try await parseBackTask(id: id)
+        XCTAssertEqual(tree.status, .inProgress); XCTAssertNil(tree.completedAt)
+        _ = try await parseBackSession(result)
+        let retry = try await model.submitEndOfSession(makeForm(completed: .yes), now: result.endedAt)
+        XCTAssertNil(retry)
+        let day = try await DailyLogStore(vaultURL: vaultURL).readDay(for: result.endedAt)
+        XCTAssertEqual(day.sessions.filter { $0.sessionID == result.sessionID }.count, 1)
+    }
+
+    func testTimedYesDoesNotBackfillLegacyDoneUnknown() async throws {
+        let id = UUID()
+        try writeTaskFile("Legacy timed completion", id: id, in: vaultURL)
+        let model = await makeConfiguredModel()
+        let (result, _) = try await runSessionToEnd(on: model, taskID: id)
+        let raw = VaultStore(vaultURL: vaultURL)
+        _ = await raw.load()
+        _ = try await raw.setStatus(id, to: .done) // legal low-level legacy Done,nil
+        await model.reloadVault()
+        let outcome = try await model.submitEndOfSession(makeForm(completed: .yes), now: result.endedAt)
+        XCTAssertEqual(outcome, .success)
+        let saved = try await parseBackTask(id: id)
+        XCTAssertEqual(saved.status, .done); XCTAssertNil(saved.completedAt)
+        _ = try await parseBackSession(result)
+    }
+
     func testConfirmEndRetainsResultEntersEndingPhaseAndClearsSessionState()
         async throws
     {

@@ -436,6 +436,7 @@ public final class AppModel {
     /// `Equatable` so callers and tests can assert the exact case — never a
     /// silent no-op.
     public enum VaultPathChangeOutcome: Equatable, Sendable {
+        case refusedWhileManualSessionUnresolved
         /// The path was applied: stores recreated, vault reloaded, state
         /// refreshed.
         case changed
@@ -465,6 +466,8 @@ public final class AppModel {
     /// of its descendants. Store-level failures surface as thrown
     /// `VaultStoreError`s unchanged.
     public enum TaskWriteError: Error, Equatable, Sendable {
+        case contextChanged(expected: UUID, current: UUID)
+        case completionCorrectionRefused(id: UUID, status: TaskStatus)
         case noVaultConfigured
         /// Issue #51: the deletion was refused because the active focus
         /// session's target is this task itself or any ID inside its
@@ -687,6 +690,7 @@ public final class AppModel {
     /// distinct so the sheet can show a specific inline reason and tests can
     /// assert the exact case.
     public enum SessionStartRefusal: Equatable, Sendable {
+        case manualSessionUnresolved
         /// A session lifecycle is already open (running or paused) — the UI
         /// shows the running timer instead of the start flow (PRD §9.1).
         case sessionAlreadyActive
@@ -774,6 +778,21 @@ public final class AppModel {
     /// never silently cleared (binding, issue #14). nil only while
     /// unconfigured.
     public private(set) var vaultURL: URL?
+    public private(set) var taskWriteContext = UUID()
+    private var manualOperation: ManualSessionOperation?
+    private var isVaultLocationChanging = false
+    private var isApplyingVaultFolderUpgrade = false
+    private var isFocusStartInFlight = false
+    private var manualTerminalResults: [UUID: ManualSessionOutcome] = [:]
+    private(set) var manualSessionRequest: ManualSessionRequest?
+    private(set) var manualSessionBusy = false
+    private(set) var manualSessionLogSaved = false
+    private(set) var manualCompletionTargetAvailable = true
+    private(set) var manualSessionOutcome: ManualSessionOutcome?
+    private(set) var manualSessionNotice: String?
+    // TasksView reports its preexisting local sheets; the phase-owned sheets
+    // are guarded independently, so no new historical flow can bypass them.
+    var isTaskModalPresented = false
     /// The vault state: `.notConfigured` while unconfigured; `.opening` from
     /// construction with a persisted path until the first load resolves
     /// (issue #53); then the mirrored last-load outcome (loaded or
@@ -782,6 +801,10 @@ public final class AppModel {
     /// The tasks from the last successful load, in filename-sorted order.
     /// Empty before the first load and in every non-loaded state.
     public private(set) var tasks: [TaskItem] = []
+    private(set) var workspaceMarkdownRevision = 0
+    private(set) var taskHierarchySnapshot: VaultHierarchySnapshot?
+    var taskHierarchy: VaultHierarchy { taskHierarchySnapshot?.hierarchy ?? VaultHierarchy() }
+    private(set) var taskHierarchyUnavailable = false
     /// Which phase the active session is in (see `ActiveSessionState`).
     public private(set) var sessionState: ActiveSessionState = .idle
     /// The pending resume-or-end decision (issue #14 recovery surfacing):
@@ -1118,10 +1141,23 @@ public final class AppModel {
         guard let store = vaultStore else {
             vaultState = .notConfigured
             tasks = []
+            taskHierarchySnapshot = nil
+            taskHierarchyUnavailable = false
             return
         }
-        let loadState = await store.load()
+        let context = taskWriteContext
+        let (loadState, hierarchy) = await store.loadTaskWorkspace()
+        guard context == taskWriteContext else { return }
         vaultState = VaultState(loadState)
+        workspaceMarkdownRevision &+= 1
+        switch hierarchy {
+        case .success(let catalog):
+            taskHierarchySnapshot = catalog
+            taskHierarchyUnavailable = false
+        case .failure:
+            taskHierarchySnapshot = nil
+            taskHierarchyUnavailable = true
+        }
         if case .loaded(let inventory) = loadState {
             tasks = inventory.tasks
         } else {
@@ -1162,6 +1198,7 @@ public final class AppModel {
     /// method's own behavior is unchanged.
     @discardableResult
     public func setVaultPath(to newURL: URL) async -> VaultPathChangeOutcome {
+        if manualSessionRequest != nil { return .refusedWhileManualSessionUnresolved }
         guard !isVaultLocationChangeRefused else { return .refusedWhileSessionActive }
         await applyVaultLocation(newURL)
         return .changed
@@ -1177,6 +1214,8 @@ public final class AppModel {
     /// choose-existing selection). Defensive only for #26: onboarding is
     /// reachable solely when unconfigured.
     private var isVaultLocationChangeRefused: Bool {
+        if isApplyingVaultFolderUpgrade { return true }
+        if manualSessionRequest != nil { return true }
         if coordinator.isActive { return true }
         // Issue #22: the pending result must log into the vault the session
         // ran against (§18) — see `setVaultPath`'s policy documentation.
@@ -1205,12 +1244,15 @@ public final class AppModel {
     /// next write's cycle or the quit flush (the documented honest posture;
     /// the 15-min tick also covers it).
     private func applyVaultLocation(_ newURL: URL) async {
+        isVaultLocationChanging = true
+        defer { isVaultLocationChanging = false }
         if let previous = syncCoordinator {
             await previous.stop()
         }
         syncCoordinator = nil
         settings.vaultPath = newURL.path(percentEncoded: false)
         vaultURL = newURL
+        taskWriteContext = UUID()
         let onWrite = makeSyncWriteHook()
         vaultStore = VaultStore(vaultURL: newURL, onVaultWrite: onWrite)
         dailyLogStore = DailyLogStore(vaultURL: newURL, onVaultWrite: onWrite)
@@ -1250,6 +1292,7 @@ public final class AppModel {
     /// backstop — a request that somehow lands while refused surfaces the
     /// per-condition remedy message, never a silent no-op.
     public func requestVaultSwitch() {
+        guard manualSessionRequest == nil, !isApplyingVaultFolderUpgrade else { return }
         isVaultSwitcherRequested = true
     }
 
@@ -1421,6 +1464,34 @@ public final class AppModel {
         await probeSyncReachability()
     }
 
+    func canApplySyncSettings(enabled: Bool, remoteDraft: String) -> Bool {
+        if enabled && remoteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        return remoteDraft == syncRemoteEntry || !Self.isUnrecognizedSyncRemoteDraft(remoteDraft)
+    }
+
+    /// Persist the confirmed draft together before reconfiguring the coordinator.
+    func applySyncSettings(enabled: Bool, remoteDraft: String) async -> Bool {
+        guard canApplySyncSettings(enabled: enabled, remoteDraft: remoteDraft) else { return false }
+        let enabledChanged = enabled != isSyncEnabled
+        let remoteChanged = remoteDraft != syncRemoteEntry
+        guard enabledChanged || remoteChanged else { return true }
+        if remoteChanged { persistSyncRemote(remoteDraft) }
+        settings.vaultSyncEnabled = enabled
+
+        if let syncCoordinator {
+            if !enabled && enabledChanged { await syncCoordinator.applyEnabled(false) }
+            if remoteChanged { await syncCoordinator.setRemote(settings.resolvedVaultSyncRemote()) }
+            if enabled && enabledChanged { await syncCoordinator.applyEnabled(true) }
+        }
+        await refreshStaticSyncHealth()
+        if enabled {
+            Task { await probeSyncReachability() }
+        }
+        return true
+    }
+
     /// The #49 remote-URL field's write path (the amendment, 2026-09-20):
     /// the field speaks GITHUB, not SSH — the PURE normalization below
     /// accepts the browser-page HTTPS form (with/without `.git`) and the
@@ -1442,25 +1513,29 @@ public final class AppModel {
     /// probe (a no-op while the static check fails).
     @discardableResult
     public func setSyncRemote(_ newValue: String) async -> SyncRemoteSetOutcome {
-        let outcome: SyncRemoteSetOutcome
-        switch Self.normalizedSyncRemote(newValue) {
-        case .ssh(let normalized):
-            settings.vaultSyncRemote = normalized
-            outcome = .saved(normalized)
-        case .unrecognized:
-            guard newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            else {
-                return .unrecognized
-            }
-            settings.vaultSyncRemote = nil
-            outcome = .cleared
-        }
+        let outcome = persistSyncRemote(newValue)
+        guard outcome != .unrecognized else { return outcome }
         if let syncCoordinator {
             await syncCoordinator.setRemote(settings.resolvedVaultSyncRemote())
         }
         await refreshStaticSyncHealth()
         await probeSyncReachability()
         return outcome
+    }
+
+    @discardableResult
+    private func persistSyncRemote(_ newValue: String) -> SyncRemoteSetOutcome {
+        switch Self.normalizedSyncRemote(newValue) {
+        case .ssh(let normalized):
+            settings.vaultSyncRemote = normalized
+            return .saved(normalized)
+        case .unrecognized:
+            guard newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .unrecognized
+            }
+            settings.vaultSyncRemote = nil
+            return .cleared
+        }
     }
 
     /// The typed outcome of `setSyncRemote(_:)` (issue #57).
@@ -1607,6 +1682,7 @@ public final class AppModel {
     /// The Vault menu's "Sync Vault…" action (issue #49): requests the
     /// app-shell Settings sheet — the #45 request-state precedent.
     public func requestSyncSheet() {
+        guard !isApplyingVaultFolderUpgrade else { return }
         isSyncSheetRequested = true
     }
 
@@ -1818,6 +1894,7 @@ public final class AppModel {
     /// (`applyVaultLocation(_:)`): settings written, both stores recreated,
     /// vault reloaded — the app lands on the Tasks view (`.loaded`).
     public enum VaultCreationOutcome: Equatable, Sendable {
+        case refusedWhileManualSessionUnresolved
         /// `<parent>/<name>` was absent: the vault root + `Tasks/` +
         /// `Logs/` were created.
         case created(URL)
@@ -1851,6 +1928,7 @@ public final class AppModel {
     /// unchanged (its degraded-state re-selection flow keeps current
     /// behavior — out of scope).
     public enum ExistingVaultOutcome: Equatable, Sendable {
+        case refusedWhileManualSessionUnresolved
         /// The folder was structurally valid: applied via `setVaultPath`
         /// exactly as today (`.changed` semantics) — zero writes to the
         /// vault. No consent required (pinned: the frictionless case).
@@ -1901,6 +1979,7 @@ public final class AppModel {
     public func createVault(
         parentURL: URL, name: String
     ) async throws -> VaultCreationOutcome {
+        if manualSessionRequest != nil { return .refusedWhileManualSessionUnresolved }
         let folderName = try VaultFolderNameSanitizer.sanitize(name)
         if isVaultLocationChangeRefused { return .refusedWhileSessionActive }
 
@@ -1969,6 +2048,7 @@ public final class AppModel {
     public func selectExistingVault(
         at url: URL, scaffoldMissingWithConsent consent: Bool
     ) async throws -> ExistingVaultOutcome {
+        if manualSessionRequest != nil { return .refusedWhileManualSessionUnresolved }
         if isVaultLocationChangeRefused { return .refusedWhileSessionActive }
 
         let validation = VaultStructureValidator.validate(at: url)
@@ -1983,6 +2063,8 @@ public final class AppModel {
                 return .selected(url)
             case .refusedWhileSessionActive:
                 return .refusedWhileSessionActive
+            case .refusedWhileManualSessionUnresolved:
+                return .refusedWhileManualSessionUnresolved
             }
         case .nameCollision:
             return .nameCollision(url)
@@ -2139,9 +2221,17 @@ public final class AppModel {
     /// store's **already-synced** inventory (engineer's choice documented on
     /// `mirrorSyncedInventory(from:)`) — no reload, no second disk read.
     @discardableResult
-    public func createTask(_ task: TaskItem) async throws -> TaskItem {
+    public func createTask(_ task: TaskItem, context: UUID? = nil, now: Date = .now) async throws -> TaskItem {
+        try await createTask(task, context: context, now: now, markdown: nil)
+    }
+
+    @discardableResult
+    func createTask(_ task: TaskItem, context: UUID? = nil, now: Date = .now,
+                    markdown: TaskEditorMarkdown?) async throws -> TaskItem {
+        try requireTaskWriteContext(context)
         guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
-        let created = try await store.create(task)
+        let created = try await store.saveTaskForm(task, expected: nil, now: now, markdown: markdown)
+        try requireTaskWriteContext(context)
         await mirrorSyncedInventory(from: store)
         return created
     }
@@ -2155,11 +2245,417 @@ public final class AppModel {
     /// exposed `tasks`/`vaultState` are refreshed from the store's
     /// already-synced inventory (no reload).
     @discardableResult
-    public func updateTask(_ task: TaskItem) async throws -> TaskItem {
+    public func updateTask(_ task: TaskItem, expected: TaskItem? = nil, context: UUID? = nil, now: Date = .now) async throws -> TaskItem {
+        try await updateTask(task, expected: expected, context: context, now: now, markdown: nil)
+    }
+
+    @discardableResult
+    func updateTask(_ task: TaskItem, expected: TaskItem? = nil, context: UUID? = nil, now: Date = .now,
+                    markdown: TaskEditorMarkdown?) async throws -> TaskItem {
+        try requireTaskWriteContext(context)
         guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
-        let updated = try await store.update(task)
+        guard let original = expected ?? tasks.first(where: { $0.id == task.id }) else {
+            throw VaultStoreError.unknownTaskID(task.id)
+        }
+        let updated = try await store.saveTaskForm(task, expected: original, now: now, markdown: markdown)
+        try requireTaskWriteContext(context)
         await mirrorSyncedInventory(from: store)
+        if markdown != nil { workspaceMarkdownRevision &+= 1 }
+        if original.status != .done, updated.status == .done {
+            completionNotice = CompletionNotice(taskTitle: updated.title)
+        }
         return updated
+    }
+
+    func createScopedTask(_ task: TaskItem, scope: TaskPresentationScope, context: UUID?, now: Date = .now,
+                          markdown: TaskEditorMarkdown? = nil) async throws {
+        try requireTaskWriteContext(context)
+        guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
+        _ = try await store.createScopedTask(task, scope: scope, now: now, markdown: markdown)
+        try requireTaskWriteContext(context)
+        await reloadVault()
+    }
+
+    @discardableResult
+    func editWorkspaceHierarchy(
+        _ edit: WorkspaceHierarchyEdit, replacing snapshot: VaultHierarchySnapshot, context: UUID
+    ) async throws -> UUID? {
+        try requireTaskWriteContext(context)
+        guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
+        let result = try await store.editWorkspaceHierarchy(edit, replacing: snapshot)
+        try requireTaskWriteContext(context)
+        await reloadVault()
+        switch edit {
+        case .createSpace: return result.hierarchy.spaces.last?.id
+        case .createProject: return result.hierarchy.projects.last?.id
+        default: return nil
+        }
+    }
+
+    func reorderWorkspaceRoots(_ ids: [UUID], context: UUID) async throws {
+        try requireTaskWriteContext(context)
+        guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
+        guard let snapshot = taskHierarchySnapshot else { throw VaultHierarchyError.staleHierarchy }
+        try await store.reorderWorkspaceRoots(ids, expected: tasks, replacing: snapshot)
+        try requireTaskWriteContext(context)
+        await reloadVault()
+    }
+
+    func previewWorkspaceFolders(context: UUID) async throws -> VaultFolderPreview {
+        try requireTaskWriteContext(context)
+        guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
+        let preview = try await store.previewWorkspaceFolders()
+        try requireTaskWriteContext(context)
+        return preview
+    }
+
+    func applyWorkspaceFolders(_ preview: VaultFolderPreview, context: UUID) async throws {
+        try requireTaskWriteContext(context)
+        guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
+        guard case .tasksView = appPhase, !isVaultLocationChanging, !isApplyingVaultFolderUpgrade,
+              manualSessionRequest == nil, !isVaultSwitcherRequested, !isSyncSheetRequested else {
+            throw VaultFolderUpgradeError.busy
+        }
+        isApplyingVaultFolderUpgrade = true
+        defer { isApplyingVaultFolderUpgrade = false }
+
+        let sync = syncCoordinator
+        await sync?.pauseForVaultUpdate()
+        let result: Result<Void, Error>
+        do {
+            try requireTaskWriteContext(context)
+            try await store.applyWorkspaceFolders(preview)
+            result = .success(())
+        } catch {
+            result = .failure(error)
+        }
+        await reloadVault()
+        let didWrite: Bool
+        switch result {
+        case .success: didWrite = preview.hasChanges
+        case .failure(let error):
+            if case .interrupted = error as? VaultFolderUpgradeError { didWrite = true }
+            else { didWrite = false }
+        }
+        await sync?.resumeAfterVaultUpdate(enabled: settings.vaultSyncEnabled, didWrite: didWrite)
+        try result.get()
+    }
+
+    func workspaceScopePage(_ id: UUID, context: UUID) async throws -> WorkspaceScopePageDraft {
+        try requireTaskWriteContext(context)
+        guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
+        let draft = try await store.workspaceScopePage(id)
+        try requireTaskWriteContext(context)
+        return draft
+    }
+
+    func saveWorkspaceScopePage(_ markdown: String, replacing draft: WorkspaceScopePageDraft, context: UUID) async throws {
+        try requireTaskWriteContext(context)
+        guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
+        try await store.saveWorkspaceScopePage(markdown, replacing: draft)
+        try requireTaskWriteContext(context)
+    }
+
+    func workspaceMarkdown(taskID: UUID, subtaskID: UUID?, context: UUID) async throws -> TaskMarkdownDraft {
+        try requireTaskWriteContext(context)
+        guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
+        let draft = try await store.workspaceMarkdown(taskID: taskID, subtaskID: subtaskID)
+        try requireTaskWriteContext(context)
+        return draft
+    }
+
+    func saveWorkspaceMarkdown(_ markdown: String, replacing draft: TaskMarkdownDraft, context: UUID) async throws {
+        try requireTaskWriteContext(context)
+        guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
+        try await store.saveWorkspaceMarkdown(markdown, replacing: draft)
+        try requireTaskWriteContext(context)
+        workspaceMarkdownRevision &+= 1
+    }
+
+    private func requireTaskWriteContext(_ expected: UUID?) throws {
+        if let expected, expected != taskWriteContext {
+            throw TaskWriteError.contextChanged(expected: expected, current: taskWriteContext)
+        }
+    }
+
+    @discardableResult
+    public func completeTask(_ id: UUID, at completedAt: Date, now: Date = .now) async throws -> StatusTransition.Outcome {
+        guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
+        let outcome = try await store.complete(id, at: completedAt, now: now)
+        await mirrorSyncedInventory(from: store)
+        recordCompletionNotice(outcome)
+        return outcome
+    }
+
+    @discardableResult
+    public func completeTask(_ id: UUID, at completedAt: Date, now: Date = .now, expected: TaskItem) async throws -> StatusTransition.Outcome {
+        guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
+        return try await completeManualTarget(id, at: completedAt, now: now, expected: expected, store: store)
+    }
+
+    private func completeManualTarget(_ id: UUID, at date: Date, now: Date, expected: TaskItem, store: VaultStore, rootIdentity: String? = nil) async throws -> StatusTransition.Outcome {
+        let outcome = try await store.complete(id, at: date, now: now, expected: expected, expectedRootIdentity: rootIdentity)
+        if vaultStore === store {
+            await mirrorSyncedInventory(from: store)
+            recordCompletionNotice(outcome)
+        }
+        return outcome
+    }
+
+    // MARK: - Historical no-timer sessions (#61)
+
+    var manualSessionOpenRefusal: ManualSessionRefusal? {
+        if manualSessionRequest != nil { return .busy }
+        return manualLifecycleRefusal()
+    }
+
+    private func manualLifecycleRefusal() -> ManualSessionRefusal? {
+        if isVaultLocationChanging { return .vaultUnavailable }
+        if isFocusStartInFlight { return .sessionActive }
+        if coordinator.isActive { return .sessionActive }
+        if isEndSessionConfirmationOpen { return .endingUnresolved }
+        if case .endingSession = appPhase { return .endingUnresolved }
+        if case .breakActive = appPhase { return .breakActive }
+        if pendingSessionRecovery != nil { return .recoveryUnresolved }
+        guard case .tasksView = appPhase, !isVaultSwitcherRequested, !isSyncSheetRequested,
+              !isTaskModalPresented else { return .wrongPhase }
+        guard case .loaded = vaultState, vaultStore != nil, dailyLogStore != nil else { return .vaultUnavailable }
+        return nil
+    }
+
+    func openManualSession(taskID: UUID, timeZone: TimeZone = .current) async -> ManualSessionOutcome {
+        if let reason = manualSessionOpenRefusal { return .refused(reason) }
+        guard let store = vaultStore, let logs = dailyLogStore else { return .refused(.vaultUnavailable) }
+        guard let tree = tasks.first(where: { $0.id == taskID || $0.chain(to: taskID) != nil }),
+              let status = tree.status(of: taskID) else { return .refused(.unknownTarget(id: taskID)) }
+        let chain = tree.chain(to: taskID) ?? []
+        let title = chain.last?.title ?? tree.title
+        let request = ManualSessionRequest(id: UUID(), sessionID: UUID(), targetID: taskID,
+            title: title, path: ([tree.title] + chain.map(\.title)).joined(separator: " › "),
+            context: taskWriteContext, timeZone: timeZone)
+        // Reservation is synchronous, BEFORE the preflight actor hop.
+        manualSessionRequest = request
+        manualSessionBusy = true
+        manualSessionLogSaved = false
+        manualCompletionTargetAvailable = true
+        manualSessionOutcome = nil
+        manualOperation = ManualSessionOperation(request: request, store: store, logs: logs, expected: tree)
+        defer { manualSessionBusy = false }
+        do {
+            let identity = try await store.validateManualSessionTarget(taskID, expected: tree)
+            manualOperation?.rootIdentity = identity
+            if let reason = manualContextRefusal(request) { throw reason }
+            _ = status // existence, irrespective of planning eligibility
+            return .opened(request)
+        } catch {
+            let result = manualFailureOutcome(error, operation: "open", saved: nil)
+            clearManualRequest()
+            return result
+        }
+    }
+
+    func cancelManualSession(_ id: UUID) -> ManualSessionOutcome {
+        guard manualSessionRequest?.id == id else { return .refused(.staleRequest(id: id)) }
+        guard !manualSessionBusy else { return .refused(.busy) }
+        guard !manualSessionLogSaved else { return .refused(.persistedSessionChanged(id: manualSessionRequest?.sessionID ?? id)) }
+        clearManualRequest()
+        return .cancelled
+    }
+
+    func closeManualSession(_ id: UUID) -> ManualSessionOutcome {
+        guard let op = manualOperation, op.request.id == id else { return .refused(.staleRequest(id: id)) }
+        guard !manualSessionBusy else { return .refused(.busy) }
+        guard op.appended else { return cancelManualSession(id) }
+        clearManualRequest()
+        return .closedKeepingSession(sessionID: op.request.sessionID)
+    }
+
+    func submitManualSession(_ id: UUID, form: ManualSessionFormState, now: Date = .now,
+                             timeZone: TimeZone = .current) async -> ManualSessionOutcome {
+        if let result = manualTerminalResults[id] { return result }
+        guard var op = manualOperation, op.request.id == id else { return .refused(.staleRequest(id: id)) }
+        guard !manualSessionBusy else { return .refused(.busy) }
+        if let reason = manualContextRefusal(op.request) {
+            return manualSubmissionResult(manualFailureOutcome(reason, operation: "submit", saved: op.appended ? op.request.sessionID : nil))
+        }
+        manualSessionBusy = true
+        defer { manualSessionBusy = false }
+        do {
+            guard op.request.timeZone == timeZone else {
+                throw ManualSessionRefusal.timeZoneChanged(expected: op.request.timeZone.identifier, current: timeZone.identifier)
+            }
+            let log: FocusSessionLog
+            if let frozen = op.log { log = frozen }
+            else {
+                log = try form.makeLog(sessionID: op.request.sessionID, taskID: op.request.targetID,
+                    now: now, timeZone: op.request.timeZone, currentTimeZone: timeZone)
+                op.log = log
+                manualOperation = op
+            }
+            if !op.appended {
+                try await op.store.validateManualSessionTarget(op.request.targetID, expected: op.expected, expectedRootIdentity: op.rootIdentity)
+                if let reason = manualContextRefusal(op.request) { throw reason }
+                do { _ = try await op.logs.appendSessionIfAbsent(log, to: log.endedAt) }
+                catch let error as DailyLogError {
+                    // Standard atomic writes never report an error after publication.
+                    // Hence inputs may be edited again, retaining the SAME session UUID.
+                    op.log = nil
+                    manualOperation = op
+                    return manualSubmissionResult(.logAppendFailed(error))
+                }
+                op.appended = true
+                manualOperation = op
+                manualSessionLogSaved = true
+            } else {
+                guard try await op.logs.containsExactSession(log, on: log.endedAt) else {
+                    throw ManualSessionRefusal.persistedSessionChanged(id: log.sessionID)
+                }
+            }
+            if let reason = manualContextRefusal(op.request) { throw reason }
+            if log.taskCompleted {
+                _ = try await completeManualTarget(log.taskID, at: log.endedAt, now: now, expected: op.expected, store: op.store, rootIdentity: op.rootIdentity)
+            }
+            let result = ManualSessionOutcome.saved(sessionID: log.sessionID, focusedMinutes: log.focusedDuration)
+            manualTerminalResults[id] = result
+            manualSessionNotice = "Session saved — \(log.focusedDuration) min focused"
+            clearManualRequest()
+            return result
+        } catch {
+            // Keep the frozen log and request when completion failed. No implicit
+            // reload, reappend, timed choice, recovery or deferred retry.
+            if !op.appended { op.log = nil; manualOperation = op }
+            return manualSubmissionResult(manualFailureOutcome(error, operation: "submit", saved: op.appended ? op.request.sessionID : nil))
+        }
+    }
+
+    func reloadManualSessionTarget(_ id: UUID) async -> ManualSessionOutcome {
+        guard var op = manualOperation, op.request.id == id else { return .refused(.staleRequest(id: id)) }
+        guard !manualSessionBusy else { return .refused(.busy) }
+        if let reason = manualContextRefusal(op.request, checkTree: false) { return .refused(reason) }
+        manualSessionBusy = true
+        defer { manualSessionBusy = false }
+        _ = await op.store.load()
+        if let reason = manualContextRefusal(op.request, checkTree: false) { return .refused(reason) }
+        let current = await op.store.tasks
+        guard let tree = current.first(where: { $0.id == op.request.targetID || $0.chain(to: op.request.targetID) != nil }),
+              let status = tree.status(of: op.request.targetID) else {
+            manualCompletionTargetAvailable = false
+            return manualSubmissionResult(.refused(.unknownTarget(id: op.request.targetID)))
+        }
+        op.expected = tree
+        do { try await op.store.validateManualSessionTarget(op.request.targetID, expected: tree, expectedRootIdentity: op.rootIdentity) }
+        catch { return manualSubmissionResult(manualFailureOutcome(error, operation: "reload", saved: op.appended ? op.request.sessionID : nil)) }
+        manualOperation = op
+        manualCompletionTargetAvailable = true
+        await mirrorSyncedInventory(from: op.store)
+        let title = tree.chain(to: op.request.targetID)?.last?.title ?? tree.title
+        return manualSubmissionResult(.reloaded(title: title, status: status))
+    }
+
+    func dismissManualSessionNotice() { manualSessionNotice = nil }
+
+    func clearManualSessionInputError() {
+        guard !manualSessionBusy, !manualSessionLogSaved else { return }
+        if case .validationFailed = manualSessionOutcome { manualSessionOutcome = nil }
+    }
+
+    /// Internal deterministic writer-injection boundary for XCTest and the
+    /// explicitly opt-in, pre-bootstrap TEMP diagnostic. No production caller.
+    func installManualSessionDiagnosticStores(tasks: VaultStore, logs: DailyLogStore) throws {
+        guard manualSessionRequest == nil, !coordinator.isActive,
+              tasks.vaultURL.standardizedFileURL.path == vaultURL?.standardizedFileURL.path,
+              logs.vaultURL.standardizedFileURL.path == vaultURL?.standardizedFileURL.path else { throw ManualSessionRefusal.vaultUnavailable }
+        vaultStore = tasks
+        dailyLogStore = logs
+    }
+
+    private func manualContextRefusal(_ request: ManualSessionRequest, checkTree: Bool = true) -> ManualSessionRefusal? {
+        if let reason = request.contextRefusal(current: taskWriteContext) { return reason }
+        if let reason = manualLifecycleRefusal() { return reason }
+        guard let op = manualOperation, vaultStore === op.store, dailyLogStore === op.logs else { return .vaultUnavailable }
+        if checkTree {
+            guard let tree = tasks.first(where: { $0.id == op.expected.id }), tree.status(of: request.targetID) != nil else {
+                return .unknownTarget(id: request.targetID)
+            }
+            guard tree == op.expected else { return .staleTask(id: request.targetID) }
+        }
+        return nil
+    }
+
+    private func manualSubmissionResult(_ outcome: ManualSessionOutcome) -> ManualSessionOutcome {
+        manualSessionOutcome = outcome
+        return outcome
+    }
+
+    private func clearManualRequest() {
+        manualOperation = nil
+        manualSessionRequest = nil
+        manualSessionLogSaved = false
+        manualSessionOutcome = nil
+    }
+
+    private func manualFailureOutcome(_ error: any Error, operation: String, saved: UUID?) -> ManualSessionOutcome {
+        let failure: ManualSessionFailure
+        switch error {
+        case let error as ManualSessionFormState.ValidationError:
+            return .validationFailed(error)
+        case let error as ManualSessionRefusal:
+            if saved == nil { return .refused(error) }
+            failure = .refused(error)
+        case let error as VaultStoreError: failure = .task(error)
+        case let error as DailyLogError: failure = .log(error)
+        default: failure = .unexpected(operation: operation, value: String(describing: error))
+        }
+        if let saved { return .completionFailedAfterLog(sessionID: saved, error: failure) }
+        return .targetFailed(failure)
+    }
+
+    @discardableResult
+    public func setCompletionDate(_ id: UUID, to completedAt: Date, now: Date = .now) async throws -> CompletionEvent.CorrectionOutcome {
+        guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
+        let outcome = try await store.setCompletionDate(id, to: completedAt, now: now)
+        await mirrorSyncedInventory(from: store)
+        return outcome
+    }
+
+    public func saveCompletion(_ id: UUID, at date: Date, correcting: Bool, context: UUID, now: Date = .now) async throws {
+        try requireTaskWriteContext(context)
+        if correcting {
+            if case .refusedNotDone(let id, let status) = try await setCompletionDate(id, to: date, now: now) {
+                throw TaskWriteError.completionCorrectionRefused(id: id, status: status)
+            }
+        } else { _ = try await completeTask(id, at: date, now: now) }
+    }
+
+    @discardableResult
+    public func saveSubtaskForm(_ subtask: SubtaskItem, expected: TaskItem, original: SubtaskItem?,
+                                toParentSubtaskID: UUID? = nil, context: UUID, now: Date = .now) async throws -> TaskItem {
+        try await saveSubtaskForm(subtask, expected: expected, original: original,
+                                  toParentSubtaskID: toParentSubtaskID, context: context, now: now, markdown: nil)
+    }
+
+    @discardableResult
+    func saveSubtaskForm(_ subtask: SubtaskItem, expected: TaskItem, original: SubtaskItem?,
+                         toParentSubtaskID: UUID? = nil, context: UUID, now: Date = .now,
+                         markdown: TaskEditorMarkdown?) async throws -> TaskItem {
+        try requireTaskWriteContext(context)
+        guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
+        let updated = try await store.saveSubtaskForm(subtask, in: expected, original: original,
+                                                      toParentSubtaskID: toParentSubtaskID, now: now, markdown: markdown)
+        try requireTaskWriteContext(context)
+        await mirrorSyncedInventory(from: store)
+        if markdown != nil { workspaceMarkdownRevision &+= 1 }
+        if expected.status != .done, updated.status == .done {
+            completionNotice = CompletionNotice(taskTitle: updated.title)
+        }
+        return updated
+    }
+
+    private func recordCompletionNotice(_ outcome: StatusTransition.Outcome) {
+        if case .transitioned(let changed) = outcome, !changed.isEmpty,
+           let owner = tasks.first(where: { changed.contains($0.id) }) {
+            completionNotice = CompletionNotice(taskTitle: owner.title)
+        }
     }
 
     /// Deletes a top-level task's whole file through `VaultStore.delete(_:)`
@@ -2217,16 +2713,14 @@ public final class AppModel {
     /// observable state.
     public func renameProject(from oldName: String, to newName: String) async throws {
         guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
-        // Find all tasks with the old project name
-        let tasksToUpdate = tasks.filter { $0.project?.name == oldName }
-        // Update each task's project field and persist
-        for task in tasksToUpdate {
-            var updatedTask = task
-            updatedTask.project = Project(name: newName)
-            _ = try await store.update(updatedTask)
+        let context = taskWriteContext
+        let renamedCatalogProject = try await store.renameLegacyProject(from: oldName, to: newName)
+        try requireTaskWriteContext(context)
+        if renamedCatalogProject {
+            await reloadVault()
+        } else {
+            await mirrorSyncedInventory(from: store)
         }
-        // Refresh the observable state from the store's synced inventory
-        await mirrorSyncedInventory(from: store)
     }
 
     /// Mirrors the store's write-synced inventory into the observable state
@@ -2266,21 +2760,25 @@ public final class AppModel {
         parentID: UUID, subtask: SubtaskItem, toParentSubtaskID: UUID? = nil
     ) async throws -> TaskItem {
         guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
-        let updated = try await store.addSubtask(
-            parentID: parentID, subtask: subtask, toParentSubtaskID: toParentSubtaskID)
+        guard let expected = tasks.first(where: { $0.id == parentID }) else {
+            // Preserve the raw store's exact unknown/not-top-level distinction.
+            return try await store.addSubtask(parentID: parentID, subtask: subtask, toParentSubtaskID: toParentSubtaskID)
+        }
+        let updated = try await store.saveSubtaskForm(subtask, in: expected, original: nil,
+            toParentSubtaskID: toParentSubtaskID, now: Date())
         await mirrorSyncedInventory(from: store)
         return updated
     }
 
     /// Persists an edit to one subtask through `VaultStore.updateSubtask(
     /// parentID:subtaskID:modified:)` (#8) and returns the updated parent
-    /// task. The `apply` closure runs inside the store and must edit only
-    /// title/status/priority/effort/deadline/notes (the #8 editable surface —
+    /// task. The `apply` closure edits a value snapshot and must edit only
+    /// title/status/completedAt/priority/effort/deadline/notes (#59 amends #8 —
     /// the store re-asserts `id` and discards `children` edits; the form
     /// never constructs them either). It is `@Sendable` (pure value
-    /// manipulation, no isolated state access) so the store can apply it at
-    /// write time to the then-current target — the store's actor applies the
-    /// edit, never a stale main-actor copy.
+    /// manipulation, no isolated state access). The store compares the entire
+    /// original tree before applying metadata and upward completion together
+    /// in one write; a stale snapshot fails closed rather than overwriting.
     ///
     /// Errors and the observable-state refresh as on `addSubtask`.
     @discardableResult
@@ -2288,8 +2786,13 @@ public final class AppModel {
         parentID: UUID, subtaskID: UUID, apply: @Sendable (inout SubtaskItem) -> Void
     ) async throws -> TaskItem {
         guard let store = vaultStore else { throw TaskWriteError.noVaultConfigured }
-        let updated = try await store.updateSubtask(
-            parentID: parentID, subtaskID: subtaskID, modified: apply)
+        guard let expected = tasks.first(where: { $0.id == parentID }),
+              let original = expected.chain(to: subtaskID)?.last else {
+            return try await store.updateSubtask(parentID: parentID, subtaskID: subtaskID, modified: apply)
+        }
+        var proposed = original
+        apply(&proposed)
+        let updated = try await store.saveSubtaskForm(proposed, in: expected, original: original, now: Date())
         await mirrorSyncedInventory(from: store)
         return updated
     }
@@ -2406,6 +2909,8 @@ public final class AppModel {
         duration: TimeInterval = FocusSessionEngine.defaultDurationSeconds
     ) async throws -> SessionStartOutcome {
         if let refusal = startPrerequisitesRefusal() { return .refused(refusal) }
+        isFocusStartInFlight = true
+        defer { isFocusStartInFlight = false }
         guard let store = vaultStore else {
             // Same check the preamble just made — narrowed for flow typing.
             return .refused(.vaultNotConfigured)
@@ -2480,6 +2985,8 @@ public final class AppModel {
         duration: TimeInterval = FocusSessionEngine.defaultDurationSeconds
     ) async throws -> SessionStartOutcome {
         if let refusal = startPrerequisitesRefusal() { return .refused(refusal) }
+        isFocusStartInFlight = true
+        defer { isFocusStartInFlight = false }
         guard let store = vaultStore else {
             return .refused(.vaultNotConfigured)
         }
@@ -2524,6 +3031,7 @@ public final class AppModel {
     /// break active → post-session choice → vault not configured → pending
     /// recovery unresolved. `nil` = all passed.
     private func startPrerequisitesRefusal() -> SessionStartRefusal? {
+        if manualSessionRequest != nil { return .manualSessionUnresolved }
         if coordinator.isActive { return .sessionAlreadyActive }
         // Issue #22: after end() the engine is idle, so the active-session
         // guard above no longer covers the still-open end-of-session flow —
@@ -2757,7 +3265,8 @@ public final class AppModel {
     /// 2. **LOG FIRST** (§18): `DailyLogStore.appendSession` to the
     ///    session's END day — `logDay(forEndedAt:)`, the local calendar day
     ///    of `ended_at` (a midnight-spanning session logs to its end day).
-    /// 3. **Completion** (§6.5) — only on Yes: `VaultStore.complete(taskID)`
+    /// 3. **Completion** (§6.5/#59) — Yes only, at result.endedAt, log first:
+    ///    `VaultStore.complete(taskID, at: result.endedAt, now: capturedNow)`
     ///    (recursive parent bubble applied with ONE whole-file rewrite)
     ///    followed by the usual synced-inventory mirror. On No: nothing.
     /// 4. **Phase → `.postSessionChoice`** (issue #23): the ending state is
@@ -2779,7 +3288,7 @@ public final class AppModel {
     ///   masked outcome case.
     @discardableResult
     func submitEndOfSession(
-        _ form: EndOfSessionFormState
+        _ form: EndOfSessionFormState, now: Date = .now
     ) async throws -> EndOfSessionOutcome? {
         guard case .endingSession(let result, _, _) = appPhase, form.isSubmittable,
             let store = vaultStore, let logs = dailyLogStore
@@ -2788,6 +3297,7 @@ public final class AppModel {
         }
 
         // Step 1: pure composition.
+        let completionNow = now
         let log = form.makeLog(from: result)
 
         // Step 2: LOG FIRST, to the END day (§13 daily files).
@@ -2806,7 +3316,7 @@ public final class AppModel {
         if form.completedChoice == .yes {
             let outcome: StatusTransition.Outcome
             do {
-                outcome = try await store.complete(result.taskID)
+                outcome = try await store.complete(result.taskID, at: result.endedAt, now: completionNow)
             } catch let error as VaultStoreError {
                 // The documented partial outcome: logged, not completed.
                 // Issue #23 routes the flow's exit to the post-session
@@ -3069,22 +3579,19 @@ public final class AppModel {
         }
     }
 
-    /// Dispatches the shared controller's focus-back signal to the lifecycle
-    /// that armed it. Session ending is synchronous; break ending reuses the
-    /// existing async append-and-route tail without forking alarm behavior.
+    /// #60: activation is acknowledgment only for SESSION alarms. Keep break
+    /// ownership even if a stray callback is delivered by an external caller.
     private func handleExpiryAlarmFocusBack() {
-        let purpose = alarmPurpose
+        guard alarmPurpose == .session else { return }
         alarmPurpose = nil
-        switch purpose {
-        case .session:
-            autoEndExpiredSession()
-        case .breakTimer:
-            expiryAlarmActionScheduler.schedule { [weak self] in
-                await self?.endBreak()
-            }
-        case nil:
-            break
-        }
+        autoEndExpiredSession()
+    }
+
+    /// Normal quit stops transient playback without ending/logging/routing.
+    public func stopExpiryAlarmForTermination() {
+        isBreakExpiryWatching = false
+        expiryAlarm.stop()
+        alarmPurpose = nil
     }
 
     /// The auto-end of an expired session (issue #33) — the shared tail of
@@ -3212,9 +3719,8 @@ public final class AppModel {
     /// the break and logs nothing — the documented honest loss).
     private var breakEngine: BreakTimerEngine?
 
-    /// Exactly-once expiry detection for the current break. Focused expiry is
-    /// considered handled and keeps the existing banner path; unfocused
-    /// expiry arms the shared alarm until focus-back ends and logs the break.
+    /// Exactly-once expiry detection; #60 requires explicit acknowledgment
+    /// regardless of focus or presentation.
     private var isBreakExpiryWatching = false
 
     /// The small non-blocking warning surfaced after a break-log append
@@ -3266,6 +3772,7 @@ public final class AppModel {
     public func takeBreak(
         duration: TimeInterval = BreakTimerEngine.defaultDurationSeconds
     ) throws {
+        guard manualSessionRequest == nil else { throw ManualSessionRefusal.busy }
         var engine = BreakTimerEngine(clock: sessionClock)
         try engine.start(duration: duration)
         breakEngine = engine
@@ -3302,16 +3809,14 @@ public final class AppModel {
         appPhase = .tasksView
     }
 
-    /// The break view's ~1 s watcher. Focused expiry remains on the existing
-    /// in-app banner with no sound; unfocused expiry starts the same bounded
-    /// alarm controller used by focus sessions.
+    /// The break view's ~1 s watcher. #60 amends focused silence and focus-back
+    /// break ending; the one endBreak path is now the only acknowledgment.
     public func evaluateBreakExpiry() {
         guard isBreakExpiryWatching, breakEngine != nil else { return }
         guard isBreakExpired else { return }
         isBreakExpiryWatching = false
-        guard !expiryAlarm.isAppActive else { return }
         alarmPurpose = .breakTimer
-        expiryAlarm.start()
+        expiryAlarm.start(policy: .explicitAcknowledgment)
     }
 
     // MARK: - Mini break mode (issue #43, the #21/#37 pattern mirrored)

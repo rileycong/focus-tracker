@@ -259,15 +259,13 @@ final class MainWindowPresentationController {
             // managing the window and the plain setFrame is safe). Fired
             // once per actual normal→compact transition (the guard above
             // returns early on duplicate requests).
-            transitionScheduler.schedule { [weak self] in
-                guard let self, let window = self.window else { return }
+            transitionScheduler.schedule { [weak self, weak window] in
+                guard let self, let window, self.window === window else { return }
                 let token = self.beginTransition()
                 self.floating.float(
-                    bundleID: AeroSpaceCLI.appBundleID
-                ) { [weak self] _ in
-                    guard let self, self.isCurrent(token),
-                        let window = self.window
-                    else { return }
+                    bundleID: AeroSpaceCLI.appBundleID, windowNumber: window.windowNumber
+                ) { [weak self, weak window] _ in
+                    guard let self, self.isCurrent(token), let window, self.window === window else { return }
                     self.applyCompact(
                         transition.compact, visibleFrame: visibleFrame, to: window)
                 }
@@ -282,15 +280,13 @@ final class MainWindowPresentationController {
             // re-tiled the window after it, drifting the position across
             // tiles and eventually off-screen). Fired once per actual
             // compact→normal transition.
-            transitionScheduler.schedule { [weak self] in
-                guard let self, let window = self.window else { return }
+            transitionScheduler.schedule { [weak self, weak window] in
+                guard let self, let window, self.window === window else { return }
                 let token = self.beginTransition()
                 self.floating.tile(
-                    bundleID: AeroSpaceCLI.appBundleID
-                ) { [weak self] _ in
-                    guard let self, self.isCurrent(token),
-                        let window = self.window
-                    else { return }
+                    bundleID: AeroSpaceCLI.appBundleID, windowNumber: window.windowNumber
+                ) { [weak self, weak window] _ in
+                    guard let self, self.isCurrent(token), let window, self.window === window else { return }
                     self.apply(restored, to: window)
                 }
             }

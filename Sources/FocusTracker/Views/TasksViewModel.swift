@@ -4,8 +4,7 @@ import SwiftUI
 
 /// The observable view model of the Tasks view (issue #15): wraps the pure
 /// `TasksGrouping` logic with the two pieces of *state* the view needs —
-/// the Done/Dropped filter toggle and single task selection (visual only for
-/// now; #16 edit and #19 start flows consume it later) — and persists
+/// the Done/Dropped filter toggle and selection in the task outline — and persists
 /// collapsible section state through the injected `CollapseStateStoring`
 /// (a `UserDefaults`-backed store in production; an isolated suite in tests).
 ///
@@ -60,9 +59,67 @@ public final class TasksViewModel {
         }
     }
 
-    /// The single selected task (visual only, #15; consumed by #16/#19).
-    /// `nil` = nothing selected. Tapping a selected row deselects it.
-    public var selectedTaskID: UUID?
+    /// The single selected row, shared by keyboard and pointer.
+    var selectedRow: OutlineRowID?
+    var listHasFocus = false
+
+    public var selectedTaskID: UUID? {
+        get { selectedRow?.itemID }
+        set { selectedRow = newValue.map(OutlineRowID.task) }
+    }
+
+    var outlineRows: [OutlineRow] {
+        var rows: [OutlineRow] = []
+        func append(_ id: OutlineRowID, parent: OutlineRowID?, key: String?, children: () -> Void) {
+            let expanded = key.map(isExpanded(forKey:))
+            rows.append(OutlineRow(id: id, parent: parent, isExpanded: expanded))
+            if expanded == true { children() }
+        }
+        func appendSubtasks(
+            _ subtasks: [SubtaskItem], taskID: UUID, parent: OutlineRowID, duplicates: Set<UUID>
+        ) {
+            for subtask in subtasks {
+                let id = OutlineRowID.subtask(taskID: taskID, id: subtask.id)
+                let key = TasksGrouping.subtaskCollapseKey(taskID: taskID, subtaskID: subtask.id)
+                if duplicates.contains(subtask.id) {
+                    if isExpanded(forKey: key) {
+                        appendSubtasks(subtask.children, taskID: taskID, parent: parent, duplicates: duplicates)
+                    }
+                } else {
+                    append(id, parent: parent, key: subtask.children.isEmpty ? nil : key) {
+                        appendSubtasks(subtask.children, taskID: taskID, parent: id, duplicates: duplicates)
+                    }
+                }
+            }
+        }
+        for section in sections {
+            let project = OutlineRowID.project(section.collapseKey)
+            append(project, parent: nil, key: section.collapseKey) {
+                for group in section.groups {
+                    let status = OutlineRowID.status(section.collapseKey, group.status)
+                    append(status, parent: project, key: group.collapseKey) {
+                        for task in group.tasks {
+                            let id = OutlineRowID.task(task.id)
+                            let key = TasksGrouping.taskCollapseKey(task.id)
+                            append(id, parent: status, key: task.subtasks.isEmpty ? nil : key) {
+                                appendSubtasks(task.subtasks, taskID: task.id, parent: id,
+                                               duplicates: task.duplicateSubtaskIDs)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return rows
+    }
+
+    func toggleOutlineBranch(_ id: OutlineRowID, key: String) {
+        toggleExpanded(forKey: key)
+        let rows = outlineRows
+        if let selectedRow, !rows.contains(where: { $0.id == selectedRow }) {
+            self.selectedRow = rows.contains(where: { $0.id == id }) ? id : nil
+        }
+    }
 
     /// Whether a drag-reorder gesture is currently in flight (issue #51's
     /// affordance-suppression flag — the pinned, documented view-layer
@@ -220,11 +277,15 @@ public final class TasksViewModel {
             set: { self.setExpanded($0, forKey: key) })
     }
 
-    // MARK: - Selection (visual only, #15)
+    // MARK: - Item selection
 
     /// Selects the task with `id`, or deselects when tapping it again.
     public func toggleSelection(of id: UUID) {
-        selectedTaskID = selectedTaskID == id ? nil : id
+        toggleSelection(.task(id))
+    }
+
+    func toggleSelection(_ row: OutlineRowID) {
+        selectedRow = selectedRow == row ? nil : row
     }
 
     /// Whether the task with `id` is currently selected (row highlight).

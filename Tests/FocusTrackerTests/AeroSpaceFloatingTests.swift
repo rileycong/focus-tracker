@@ -249,15 +249,17 @@ final class AeroSpaceFloatingTests: XCTestCase {
 
     // MARK: - Production flow: resolve → list-windows → layout
 
-    func testFloatRunsResolutionThenFloatingLayoutWithTheParsedWindowID() async {
+    func testFloatTargetsTheOwnedWindowRatherThanTheFirstSameBundleSheet() async {
+        let sheet = "4210 \(AeroSpaceCLI.appBundleID)\n"
         let runner = ScriptedRunner(
-            script: Self.scriptAnsweringListWindows(Self.listWindowsOutput))
+            script: Self.scriptAnsweringListWindows(sheet + Self.listWindowsOutput))
         let scheduler = ManualScheduler()
         let floating = makeFloating(runner: runner, scheduler: scheduler)
         let completion = CompletionBox()
 
         floating.float(
-            bundleID: AeroSpaceCLI.appBundleID, completion: { completion.record($0) })
+            bundleID: AeroSpaceCLI.appBundleID, windowNumber: 4242,
+            completion: { completion.record($0) })
         await scheduler.runAll()
 
         XCTAssertEqual(
@@ -283,7 +285,8 @@ final class AeroSpaceFloatingTests: XCTestCase {
         let completion = CompletionBox()
 
         floating.tile(
-            bundleID: AeroSpaceCLI.appBundleID, completion: { completion.record($0) })
+            bundleID: AeroSpaceCLI.appBundleID, windowNumber: 4242,
+            completion: { completion.record($0) })
         await scheduler.runAll()
 
         XCTAssertEqual(
@@ -307,7 +310,8 @@ final class AeroSpaceFloatingTests: XCTestCase {
         let completion = CompletionBox()
 
         floating.float(
-            bundleID: AeroSpaceCLI.appBundleID, completion: { completion.record($0) })
+            bundleID: AeroSpaceCLI.appBundleID, windowNumber: 4242,
+            completion: { completion.record($0) })
         await scheduler.runAll()
 
         XCTAssertEqual(
@@ -328,7 +332,8 @@ final class AeroSpaceFloatingTests: XCTestCase {
         let completion = CompletionBox()
 
         floating.tile(
-            bundleID: AeroSpaceCLI.appBundleID, completion: { completion.record($0) })
+            bundleID: AeroSpaceCLI.appBundleID, windowNumber: 4242,
+            completion: { completion.record($0) })
         await scheduler.runAll()
 
         XCTAssertEqual(
@@ -349,7 +354,8 @@ final class AeroSpaceFloatingTests: XCTestCase {
         let completion = CompletionBox()
 
         floating.float(
-            bundleID: AeroSpaceCLI.appBundleID, completion: { completion.record($0) })
+            bundleID: AeroSpaceCLI.appBundleID, windowNumber: 4242,
+            completion: { completion.record($0) })
         await scheduler.runAll()
 
         XCTAssertEqual(
@@ -358,22 +364,22 @@ final class AeroSpaceFloatingTests: XCTestCase {
         XCTAssertEqual(completion.value, false)
     }
 
-    func testUnparsableListWindowsOutputIsASilentNoOp() async {
-        // Exit 0, but no parseable line for our bundle id.
+    func testMissingOwnedWindowNeverChangesAnotherWindowOfTheSameBundle() async {
         let runner = ScriptedRunner(
-            script: Self.scriptAnsweringListWindows("12029 com.apple.Safari\n"))
+            script: Self.scriptAnsweringListWindows("4210 \(AeroSpaceCLI.appBundleID)\n4242 com.apple.Safari\n"))
         let scheduler = ManualScheduler()
         let floating = makeFloating(runner: runner, scheduler: scheduler)
         let completion = CompletionBox()
 
         floating.float(
-            bundleID: AeroSpaceCLI.appBundleID, completion: { completion.record($0) })
+            bundleID: AeroSpaceCLI.appBundleID, windowNumber: 4242,
+            completion: { completion.record($0) })
         await scheduler.runAll()
 
         XCTAssertEqual(
             runner.invocations.map(\.arguments),
             [AeroSpaceCLI.listWindowsArguments()],
-            "no matching bundle-id line → no layout command")
+            "no matching window-number and bundle-ID pair → no layout command")
         XCTAssertEqual(completion.value, false)
     }
 
@@ -386,10 +392,10 @@ final class AeroSpaceFloatingTests: XCTestCase {
         let tileCompletion = CompletionBox()
 
         floating.float(
-            bundleID: AeroSpaceCLI.appBundleID,
+            bundleID: AeroSpaceCLI.appBundleID, windowNumber: 4242,
             completion: { floatCompletion.record($0) })
         floating.tile(
-            bundleID: AeroSpaceCLI.appBundleID,
+            bundleID: AeroSpaceCLI.appBundleID, windowNumber: 4242,
             completion: { tileCompletion.record($0) })
         await scheduler.runAll()
 
@@ -417,7 +423,8 @@ final class AeroSpaceFloatingTests: XCTestCase {
         let completion = CompletionBox()
 
         floating.float(
-            bundleID: AeroSpaceCLI.appBundleID, completion: { completion.record($0) })
+            bundleID: AeroSpaceCLI.appBundleID, windowNumber: 4242,
+            completion: { completion.record($0) })
         await scheduler.runAll()
 
         XCTAssertEqual(runner.invocations.count, 2, "the layout WAS attempted")

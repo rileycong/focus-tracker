@@ -19,33 +19,27 @@ struct SubtaskFormRequest: Identifiable {
 
     let id = UUID()
     let mode: Mode
+    var context: UUID? = nil
+    var expectedTree: TaskItem? = nil
 }
 
-/// The create/edit subtask form (issue #17, PRD §5.4, §20.2): one sheet
-/// capturing the simplified subtask field set — title (required), status
-/// (all five, default `To Do`), priority, effort, deadline, notes —
-/// persisting through `AppModel` → `VaultStore` (#8). **No project/categories
-/// fields** (pinned, PRD §5.4: subtasks inherit both from ancestors); the
-/// form says so. The form never touches the filesystem directly (PRD §3.1,
-/// §18).
-///
-/// # Presentation and keyboard (the #16 patterns, reused)
-/// A **sheet** over the Tasks window (a half-completed form must survive
-/// clicks elsewhere); Enter triggers the default (save) action — it only
-/// closes the form when the form is valid — and Esc cancels. Validation
-/// errors are shown inline next to their fields and block the save (the
-/// form stays open); store errors surface inline too. On success the form
-/// closes. Dark calm styling per the #15 `DesignTokens`.
+/// Edits a subtask's fields and description in the owning task note.
+/// Subtasks inherit categories and placement and can be nested at any depth.
 struct SubtaskFormView: View {
 
     /// Create or edit (which subtask to pre-fill and preserve identity/tree
     /// fields from — see `SubtaskFormState.makeSubtask(preserving:)`).
     let request: SubtaskFormRequest
+    let parentTitle: String?
+    let placementLabel: String?
+    let presentation: TaskEditorPresentation
+    let loadMarkdown: (() async throws -> TaskMarkdownDraft)?
     /// Persists the built subtask (create or update — chosen by the caller
     /// from the mode) through `AppModel`. Thrown errors surface inline.
-    let onSave: (SubtaskItem) async throws -> Void
+    let onSave: (SubtaskItem, TaskEditorMarkdown?) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var titleFocused: Bool
 
     @State private var state: SubtaskFormState
     @State private var hasDeadline: Bool
@@ -53,12 +47,24 @@ struct SubtaskFormView: View {
     @State private var showValidationErrors = false
     @State private var isSaving = false
     @State private var saveErrorMessage: String?
+    @State private var completionInputError: String?
+    @State private var markdown = ""
+    @State private var markdownDraft: TaskMarkdownDraft?
+    @State private var markdownError: String?
 
     init(
         request: SubtaskFormRequest,
-        onSave: @escaping (SubtaskItem) async throws -> Void
+        parentTitle: String? = nil,
+        placementLabel: String? = nil,
+        presentation: TaskEditorPresentation = .sheet,
+        loadMarkdown: (() async throws -> TaskMarkdownDraft)? = nil,
+        onSave: @escaping (SubtaskItem, TaskEditorMarkdown?) async throws -> Void
     ) {
         self.request = request
+        self.parentTitle = parentTitle
+        self.placementLabel = placementLabel
+        self.presentation = presentation
+        self.loadMarkdown = loadMarkdown
         self.onSave = onSave
 
         let initialState: SubtaskFormState
@@ -73,77 +79,106 @@ struct SubtaskFormView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-                .overlay(DesignTokens.divider)
-            ScrollView {
-                VStack(alignment: .leading, spacing: DesignTokens.spacingM) {
+        TaskEditorChrome(presentation: presentation, heading: modeTitle, subtitle: parentTitle.map { "Under \($0)" },
+                        identifier: "subtaskForm.title") {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 14) {
                     titleField
-                    statusField
-                    priorityAndEffortField
-                    deadlineField
-                    notesField
-                    if let saveErrorMessage {
-                        inlineError(saveErrorMessage)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 10, alignment: .topLeading)],
+                              alignment: .leading, spacing: 14) {
+                        statusField
+                        priorityField
+                        effortField
+                        deadlineField
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Placement").foregroundStyle(.secondary)
+                            if let placementLabel { Text(placementLabel) }
+                            Text("Inherited from the top-level task").foregroundStyle(.secondary)
+                        }
+                    }
+                    if state.status == .done {
+                        CompletionDateField(date: $state.completedAt, validationError: $completionInputError)
                     }
                 }
-                .padding(DesignTokens.spacingL)
+                if presentation.metrics != nil { Divider() }
+                TaskEditorDescription(
+                    markdown: $markdown, loading: loadingMarkdown, error: markdownError,
+                    identifier: "subtaskForm.description", fontSize: presentation.metrics?.taskSize ?? 15,
+                    headingFont: presentation.metrics?.heading)
+                if case .edit(_, let original) = request.mode, original.notes != nil {
+                    DisclosureGroup("Legacy Notes") { notesField }
+                        .foregroundStyle(.secondary)
+                }
+                if let saveErrorMessage {
+                    inlineError(saveErrorMessage)
+                        .accessibilityIdentifier("subtaskForm.error")
+                }
             }
-            Divider()
-                .overlay(DesignTokens.divider)
+            .disabled(isSaving)
+        } footer: {
             footer
         }
         .background(DesignTokens.background)
-        .frame(width: 430)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(Text(modeTitle))
+        .interactiveDismissDisabled(isSaving)
+        .task { titleFocused = true }
+        .task { await prepareMarkdown() }
+        .onChange(of: state.status) { old, new in
+            completionInputError = nil
+            if new == .done, old != .done { state.completedAt = Date() }
+            if new != .done { state.completedAt = nil }
+        }
     }
 
-    // MARK: - Chrome
-
-    private var modeTitle: String {
-        if case .edit = request.mode { return "Edit Subtask" }
-        return "New Subtask"
+    private var creating: Bool {
+        if case .create = request.mode { return true }
+        return false
     }
 
-    private var header: some View {
-        Text(modeTitle)
-            .font(DesignTokens.sheetHeaderFont)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, DesignTokens.spacingL)
-            .padding(.vertical, DesignTokens.spacingM)
+    private var modeTitle: String { creating ? "Add Subtask" : "Edit Subtask" }
+
+    private var loadingMarkdown: Bool { loadMarkdown != nil && markdownDraft == nil && markdownError == nil }
+
+    private func prepareMarkdown() async {
+        guard let loadMarkdown, markdownDraft == nil else { return }
+        do {
+            let draft = try await loadMarkdown()
+            markdown = draft.markdown
+            markdownDraft = draft
+        } catch {
+            markdownError = "Could not read the description."
+        }
     }
 
     private var footer: some View {
         HStack {
-            Text("Subtasks inherit the project and categories of their parent.")
-                .font(DesignTokens.annotationFont)
-                .foregroundStyle(.secondary)
-            Spacer()
-            Button("Cancel", role: .cancel) { dismiss() }
+            if presentation.metrics == nil { Spacer() }
+            Button("Cancel", role: .cancel) { presentation.close(using: dismiss) }
                 .keyboardShortcut(.cancelAction)
-            Button(saveButtonTitle, action: save)
-                .keyboardShortcut(.defaultAction)
                 .disabled(isSaving)
+                .accessibilityIdentifier("subtaskForm.cancel")
+            if presentation.metrics != nil { Spacer() }
+            Button(saveButtonTitle, action: save)
+                .keyboardShortcut(presentation.metrics == nil ? .defaultAction : KeyboardShortcut("s", modifiers: .command))
+                .disabled(isSaving || loadingMarkdown || completionInputError != nil)
+                .accessibilityIdentifier("subtaskForm.save")
         }
-        .padding(.horizontal, DesignTokens.spacingL)
-        .padding(.vertical, DesignTokens.spacingM)
     }
 
     private var saveButtonTitle: String {
-        if case .edit = request.mode { return "Save Changes" }
-        return "Create Subtask"
+        if case .edit = request.mode { return presentation.metrics == nil ? "Save Changes" : "Save" }
+        return "Add Subtask"
     }
 
     // MARK: - Fields
 
     private var titleField: some View {
         VStack(alignment: .leading, spacing: DesignTokens.spacingXS) {
-            Text("Title")
-                .font(DesignTokens.statusGroupFont)
+            if presentation.metrics == nil { Text("Title") }
             TextField("Subtask title", text: $state.title)
-                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("subtaskForm.taskTitle")
+                .modifier(TaskEditorTitleAppearance(metrics: presentation.metrics, focused: titleFocused))
+                .focused($titleFocused)
+                .onSubmit { if creating { save() } }
             if showValidationErrors && !state.hasValidTitle {
                 inlineError("A title is required (whitespace-only counts as empty).")
             }
@@ -152,8 +187,7 @@ struct SubtaskFormView: View {
 
     private var statusField: some View {
         VStack(alignment: .leading, spacing: DesignTokens.spacingXS) {
-            Text("Status")
-                .font(DesignTokens.statusGroupFont)
+            Text("Status").foregroundStyle(.secondary)
             // All five statuses selectable — including `Done` (same
             // documented reading as #16); default `To Do`.
             Picker("Status", selection: $state.status) {
@@ -161,64 +195,62 @@ struct SubtaskFormView: View {
                     Text(status.rawValue).tag(status)
                 }
             }
+            .accessibilityIdentifier("subtaskForm.status")
             .pickerStyle(.menu)
             .labelsHidden()
         }
     }
 
-    private var priorityAndEffortField: some View {
-        HStack(alignment: .top, spacing: DesignTokens.spacingL) {
-            VStack(alignment: .leading, spacing: DesignTokens.spacingXS) {
-                Text("Priority")
-                    .font(DesignTokens.statusGroupFont)
-                Picker("Priority", selection: $state.priority) {
-                    Text("None").tag(Priority?.none)
-                    ForEach(Priority.allCases, id: \.self) { priority in
-                        Text(priority.rawValue).tag(Priority?.some(priority))
-                    }
+    private var priorityField: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Priority").foregroundStyle(.secondary)
+            Picker("Priority", selection: $state.priority) {
+                Text("None").tag(Priority?.none)
+                ForEach(Priority.allCases, id: \.self) { priority in
+                    Text(priority.rawValue.capitalized).tag(Priority?.some(priority))
                 }
-                .pickerStyle(.menu)
-                .labelsHidden()
             }
-            VStack(alignment: .leading, spacing: DesignTokens.spacingXS) {
-                Text("Effort")
-                    .font(DesignTokens.statusGroupFont)
-                Picker("Effort", selection: $state.effort) {
-                    Text("None").tag(Effort?.none)
-                    ForEach(Effort.allCases, id: \.self) { effort in
-                        Text(effort.rawValue).tag(Effort?.some(effort))
-                    }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .accessibilityIdentifier("subtaskForm.priority")
+        }
+    }
+
+    private var effortField: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Effort").foregroundStyle(.secondary)
+            Picker("Effort", selection: $state.effort) {
+                Text("None").tag(Effort?.none)
+                ForEach(Effort.allCases, id: \.self) { effort in
+                    Text(effort.rawValue).tag(Effort?.some(effort))
                 }
-                .pickerStyle(.menu)
-                .labelsHidden()
             }
-            Spacer()
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .accessibilityIdentifier("subtaskForm.effort")
         }
     }
 
     private var deadlineField: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.spacingXS) {
-            Toggle("Deadline", isOn: $hasDeadline)
-                .font(DesignTokens.statusGroupFont)
-                .onChange(of: hasDeadline) { _, isOn in
-                    if isOn {
-                        if state.deadline == nil {
-                            let day = FormDeadline.canonical(from: .now)
-                            deadlinePick = day
-                            state.deadline = day
-                        }
-                    } else {
-                        state.deadline = nil
-                    }
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Deadline").foregroundStyle(.secondary)
+            if hasDeadline {
+                DatePicker("Deadline", selection: $deadlinePick, displayedComponents: [.date])
+                    .labelsHidden()
+                    .accessibilityIdentifier("subtaskForm.deadline")
+                    .onChange(of: deadlinePick) { _, picked in state.deadline = FormDeadline.canonical(from: picked) }
+            }
+            Button(hasDeadline ? "Clear deadline" : "Set deadline") {
+                if hasDeadline {
+                    state.deadline = nil
+                } else {
+                    let day = FormDeadline.canonical(from: .now)
+                    deadlinePick = day
+                    state.deadline = day
                 }
-            DatePicker(
-                "Deadline", selection: $deadlinePick,
-                displayedComponents: [.date])
-                .labelsHidden()
-                .disabled(!hasDeadline)
-                .onChange(of: deadlinePick) { _, picked in
-                    state.deadline = FormDeadline.canonical(from: picked)
-                }
+                hasDeadline.toggle()
+            }
+            .font(.system(size: 13))
         }
     }
 
@@ -248,7 +280,7 @@ struct SubtaskFormView: View {
     // MARK: - Saving
 
     private func save() {
-        guard !isSaving else { return }
+        guard !isSaving, !loadingMarkdown, completionInputError == nil else { return }
         guard state.isValid else {
             showValidationErrors = true
             return
@@ -259,14 +291,16 @@ struct SubtaskFormView: View {
         let original: SubtaskItem?
         if case .edit(_, let subtask) = request.mode { original = subtask } else { original = nil }
         let subtask = state.makeSubtask(preserving: original)
+        let change: TaskEditorMarkdown? = creating
+            ? .create(markdown) : markdownDraft.map { .edit(markdown, replacing: $0) }
         Task {
             do {
-                try await onSave(subtask)
-                dismiss()
+                try await onSave(subtask, change)
+                presentation.close(using: dismiss)
             } catch {
                 // Store errors surface inline and keep the form open (the
                 // #16 pattern) — the user's edits are never discarded.
-                saveErrorMessage = error.localizedDescription
+                saveErrorMessage = String(describing: error)
                 isSaving = false
             }
         }

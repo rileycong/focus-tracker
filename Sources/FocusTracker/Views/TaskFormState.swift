@@ -35,6 +35,7 @@ struct TaskFormState: Equatable, Sendable {
     /// selectable — including `Done` — because PRD §8.5 requires a status,
     /// it does not restrict which one (documented reading, issue #16).
     var status: TaskStatus = .toDo
+    var completedAt: Date?
     /// The project name, or nil for no project (§6.4: optional).
     var projectName: String?
     /// Priority (§6.6), or nil for none.
@@ -85,6 +86,7 @@ struct TaskFormState: Equatable, Sendable {
         title = task.title
         categoryNames = task.categories.map(\.name)
         status = task.status
+        completedAt = task.completedAt
         projectName = task.project?.name
         priority = task.priority
         effort = task.effort
@@ -123,6 +125,7 @@ struct TaskFormState: Equatable, Sendable {
             title: trimmedTitle,
             categories: categoryNames.map(Category.init(name:)),
             status: status,
+            completedAt: status == .done ? completedAt : nil,
             project: project,
             priority: priority,
             effort: effort,

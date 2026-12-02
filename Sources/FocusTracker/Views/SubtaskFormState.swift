@@ -38,6 +38,7 @@ struct SubtaskFormState: Equatable, Sendable {
     /// selectable — same documented reading as #16 ("status required", not
     /// "status restricted").
     var status: TaskStatus = .toDo
+    var completedAt: Date?
     /// Priority (§6.6), or nil for none.
     var priority: Priority?
     /// Effort bucket (§6.7), or nil for none.
@@ -81,6 +82,7 @@ struct SubtaskFormState: Equatable, Sendable {
     init(subtask: SubtaskItem) {
         title = subtask.title
         status = subtask.status
+        completedAt = subtask.completedAt
         priority = subtask.priority
         effort = subtask.effort
         deadline = subtask.deadline
@@ -105,6 +107,7 @@ struct SubtaskFormState: Equatable, Sendable {
             id: original?.id ?? UUID(),
             title: trimmedTitle,
             status: status,
+            completedAt: status == .done ? completedAt : nil,
             priority: priority,
             effort: effort,
             deadline: deadline,

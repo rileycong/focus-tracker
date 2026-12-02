@@ -165,7 +165,7 @@ final class FrontmatterCodecTests: XCTestCase {
         for name in ["Plan Q4 roadmap.md", "Read Deep Work.md", "Renew passport.md"] {
             let (text, first, body) = try parseFixture(name)
             let second = try FrontmatterCodec.parseTask(
-                FrontmatterCodec.encode(task: first, body: body))
+                try FrontmatterCodec.encode(task: first, body: body))
             XCTAssertEqual(second, first, "model round-trip failed for \(name)")
             XCTAssertEqual(
                 try FrontmatterCodec.split(FrontmatterCodec.encode(task: first, body: body)).body,
@@ -204,9 +204,9 @@ final class FrontmatterCodecTests: XCTestCase {
         inputs.append(("synthetic", synthetic, "\nBody with hr:\n\n---\n\nStill body.\n"))
         inputs.append(("minimal", try TaskItem(title: "Minimal", categories: [Category(name: "Admin")]), ""))
         for (name, task, body) in inputs {
-            let first = FrontmatterCodec.encode(task: task, body: body)
+            let first = try FrontmatterCodec.encode(task: task, body: body)
             let reparsed = try FrontmatterCodec.split(first)
-            let second = FrontmatterCodec.encode(
+            let second = try FrontmatterCodec.encode(
                 task: try FrontmatterCodec.decodeTask(frontmatter: reparsed.frontmatter),
                 body: reparsed.body)
             XCTAssertEqual(second, first, "byte instability for \(name)")
@@ -221,7 +221,7 @@ final class FrontmatterCodecTests: XCTestCase {
         let (frontmatter, splitBody) = try FrontmatterCodec.split(text)
         XCTAssertEqual(splitBody, body, "body must be byte-for-byte, `---` lines included")
         let task = try FrontmatterCodec.decodeTask(frontmatter: frontmatter)
-        let encoded = FrontmatterCodec.encode(task: task, body: splitBody)
+        let encoded = try FrontmatterCodec.encode(task: task, body: splitBody)
         XCTAssertTrue(encoded.hasSuffix(body), "serialization must end with the exact body")
         XCTAssertEqual(encoded, text, "full round-trip is byte-identical")
     }
@@ -231,7 +231,7 @@ final class FrontmatterCodecTests: XCTestCase {
             let (frontmatter, body) = try FrontmatterCodec.split(text)
             XCTAssertEqual(body, "")
             let task = try FrontmatterCodec.decodeTask(frontmatter: frontmatter)
-            let encoded = FrontmatterCodec.encode(task: task, body: body)
+            let encoded = try FrontmatterCodec.encode(task: task, body: body)
             XCTAssertEqual(encoded, "---\n" + baseYAML + "\n---\n")
             XCTAssertEqual(encoded.hasSuffix("---\n"), true)
         }
@@ -242,7 +242,7 @@ final class FrontmatterCodecTests: XCTestCase {
         let (frontmatter, body) = try FrontmatterCodec.split(text)
         XCTAssertEqual(body, "Body directly after delimiter.")
         let task = try FrontmatterCodec.decodeTask(frontmatter: frontmatter)
-        XCTAssertEqual(FrontmatterCodec.encode(task: task, body: body), text)
+        XCTAssertEqual(try FrontmatterCodec.encode(task: task, body: body), text)
     }
 
     func testSplitExtractsFrontmatterBetweenFirstTwoDelimitersOnly() throws {
@@ -289,7 +289,7 @@ final class FrontmatterCodecTests: XCTestCase {
             status: .inProgress,
             notes: notes,
             subtasks: [subtask])
-        let encoded = FrontmatterCodec.encode(task: task, body: "\n中文 body — café 🚀\n")
+        let encoded = try FrontmatterCodec.encode(task: task, body: "\n中文 body — café 🚀\n")
         let decoded = try FrontmatterCodec.parseTask(encoded)
         XCTAssertEqual(decoded, task)
         XCTAssertEqual(try FrontmatterCodec.split(encoded).body, "\n中文 body — café 🚀\n")
@@ -298,7 +298,7 @@ final class FrontmatterCodecTests: XCTestCase {
     func testEmptyStringCategoryRoundTripsLosslessly() throws {
         let task = try TaskItem(
             title: "Empty category", categories: [Category(name: "")], status: .toDo)
-        let encoded = FrontmatterCodec.encode(task: task, body: "")
+        let encoded = try FrontmatterCodec.encode(task: task, body: "")
         XCTAssertTrue(encoded.contains("  - ''"), "empty category must be quoted: \(encoded)")
         let decoded = try FrontmatterCodec.parseTask(encoded)
         XCTAssertEqual(decoded, task)
@@ -312,7 +312,7 @@ final class FrontmatterCodecTests: XCTestCase {
         let task = try TaskItem(
             title: "Deadline task", categories: [Category(name: "Planning")],
             status: .toDo, deadline: deadline)
-        let encoded = FrontmatterCodec.encode(task: task, body: "\nBody.\n")
+        let encoded = try FrontmatterCodec.encode(task: task, body: "\nBody.\n")
         XCTAssertTrue(encoded.contains("\ndeadline: 2026-10-15\n"), encoded)
         let decoded = try FrontmatterCodec.parseTask(encoded)
         XCTAssertEqual(decoded.deadline, deadline)

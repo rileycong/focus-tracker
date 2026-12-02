@@ -72,7 +72,8 @@ public actor DailyLogStore {
     public let vaultURL: URL
 
     /// The file-system writer used for every write (consumed as-is from #5).
-    private let fileWriter = AtomicFileWriter()
+    private let fileWriter: AtomicFileWriter
+    private let manualWriteHook: AtomicFileWriter.Hook?
 
     /// - Parameter vaultURL: the user-configurable vault location.
     /// - Parameter onVaultWrite: the #49 vault-write hook — invoked once
@@ -81,7 +82,14 @@ public actor DailyLogStore {
     ///   through it). DEFAULTED nil: zero existing call-site or test
     ///   changes; `AppModel` passes the closure at construction.
     public init(vaultURL: URL, onVaultWrite: (@Sendable () -> Void)? = nil) {
+        self.init(vaultURL: vaultURL, fileWriter: AtomicFileWriter(), manualWriteHook: nil, onVaultWrite: onVaultWrite)
+    }
+
+    init(vaultURL: URL, fileWriter: AtomicFileWriter,
+         manualWriteHook: AtomicFileWriter.Hook? = nil, onVaultWrite: (@Sendable () -> Void)? = nil) {
         self.vaultURL = vaultURL
+        self.fileWriter = fileWriter
+        self.manualWriteHook = manualWriteHook
         self.onVaultWrite = onVaultWrite
     }
 
@@ -121,6 +129,89 @@ public actor DailyLogStore {
     }
 
     // MARK: - Appending
+
+    public enum SessionAppendOutcome: Equatable, Sendable { case appended, alreadyPresent }
+
+    /// #61 only: actor-serialized idempotency + optimistic raw-byte guard at
+    /// publication. Not a filesystem-wide CAS: an uncooperative writer can still
+    /// race the final comparison/rename. Legacy timed/break writes stay unchanged.
+    public func appendSessionIfAbsent(_ session: FocusSessionLog, to date: Date) throws -> SessionAppendOutcome {
+        if let failure = DailyLogCodec.appendValidationFailure(for: session) { throw failure }
+        let url = fileURL(for: date)
+        let before = try manualBytes(at: url)
+        let parsed = try manualParsed(before, at: url)
+        let matches = parsed.log.sessions.filter { $0.sessionID == session.sessionID }
+        if !matches.isEmpty {
+            guard matches.count == 1, matches[0] == session else {
+                throw DailyLogError.sessionIDConflict(sessionID: session.sessionID, day: url.lastPathComponent)
+            }
+            return .alreadyPresent
+        }
+        // Do not recreate a disappeared vault root for an unresolved request.
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: vaultURL.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw DailyLogError.writeFailed(.directoryMissing(path: vaultURL.path))
+        }
+        // Manual retry must never reconstruct a disappeared vault root. Unlike
+        // legacy timed append, this mkdir intentionally has NO intermediate dirs.
+        do { try FileManager.default.createDirectory(at: logsDirectory, withIntermediateDirectories: false) }
+        catch {
+            var directory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: logsDirectory.path, isDirectory: &directory), directory.boolValue else {
+                throw DailyLogError.directoryCreationFailed(path: logsDirectory.path, reason: String(describing: error))
+            }
+        }
+        let bytes = Data(DailyLogCodec.encodeDay(sessions: parsed.log.sessions + [session],
+                                                breaks: parsed.log.breaks, body: parsed.body).utf8)
+        let hook = manualWriteHook
+        let writer = AtomicFileWriter(hook: { event in
+            try hook?(event)
+            if case .beforeRename = event {
+                let current: Data?
+                do { current = try Self.manualBytesForComparison(at: url) }
+                catch { throw DailyLogError.dayChangedExternally(day: url.lastPathComponent) }
+                guard current == before else {
+                    throw DailyLogError.dayChangedExternally(day: url.lastPathComponent)
+                }
+            }
+        })
+        do { try writer.write(bytes, to: url) }
+        catch let error as AtomicFileWriterError { throw DailyLogError.writeFailed(error) }
+        onVaultWrite?()
+        return .appended
+    }
+
+    /// Read-only retry check; a removed/modified frozen session is never recreated.
+    public func containsExactSession(_ session: FocusSessionLog, on date: Date) throws -> Bool {
+        let url = fileURL(for: date)
+        let matches = try manualParsed(manualBytes(at: url), at: url).log.sessions.filter { $0.sessionID == session.sessionID }
+        return matches.count == 1 && matches[0] == session
+    }
+
+    private func manualBytes(at url: URL) throws -> Data? {
+        try Self.manualBytesForComparison(at: url)
+    }
+
+    private nonisolated static func manualBytesForComparison(at url: URL) throws -> Data? {
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) else { return nil }
+        guard !directory.boolValue else { throw DailyLogError.dayPathIsADirectory(url.path) }
+        do { return try Data(contentsOf: url) }
+        catch {
+            let underlying = error as NSError
+            // NSError.description includes an NSUnderlyingError OBJECT ADDRESS.
+            // Manual failures retain stable domain/code/message values instead;
+            // the legacy timed reader remains untouched.
+            throw DailyLogError.unreadableFile(fileName: url.lastPathComponent,
+                reason: "\(underlying.domain)(\(underlying.code)): \(underlying.localizedDescription)")
+        }
+    }
+
+    private func manualParsed(_ data: Data?, at url: URL) throws -> ParsedDailyLog {
+        guard let data else { return ParsedDailyLog(log: DailyLog(), body: "") }
+        guard let text = String(data: data, encoding: .utf8) else { throw DailyLogError.nonUTF8Encoded(url.lastPathComponent) }
+        return try DailyLogCodec.parseDay(text)
+    }
 
     /// Appends `session` at the END of the day file's `sessions:` list (PRD
     /// §13). See the type documentation for the full contract: arithmetic

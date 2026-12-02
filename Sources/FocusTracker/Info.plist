@@ -26,5 +26,17 @@
 	<string>14.0</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>SUAutomaticallyUpdate</key>
+	<false/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/rileycong/focus-tracker/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>4mjMrVNOBey8r9HtN5CrZlTMEya0WpPn7PW9txprqRo=</string>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
 </dict>
 </plist>

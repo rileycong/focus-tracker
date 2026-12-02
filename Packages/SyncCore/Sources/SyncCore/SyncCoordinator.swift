@@ -196,6 +196,18 @@ public actor SyncCoordinator {
         debounceTask = nil
     }
 
+    /// Stop new cycles and wait for the current cycle before a vault-wide write.
+    public func pauseForVaultUpdate() async {
+        stop()
+        _ = await cycleTask?.value
+    }
+
+    /// Re-arm queued writes after a successful or unsuccessful vault update.
+    public func resumeAfterVaultUpdate(enabled: Bool, didWrite: Bool) async {
+        await applyEnabled(enabled)
+        if hasUnSyncedWrites || didWrite { noteVaultWrite() }
+    }
+
     // MARK: - Entries (the pinned triggers)
 
     /// The [Push] trigger: every successful vault write lands here. With

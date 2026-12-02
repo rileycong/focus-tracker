@@ -49,8 +49,8 @@ enum DailyLogDay {
 
     /// Formats `date` as the offset-less second-precision timestamp convention
     /// (`2026-09-04T10:00:00`, local wall clock).
-    static func timestampString(from date: Date) -> String {
-        let formatter = makeTimestampFormatter()
+    static func timestampString(from date: Date, timeZone: TimeZone = .current) -> String {
+        let formatter = makeTimestampFormatter(timeZone: timeZone)
         return formatter.string(from: date)
     }
 
@@ -58,17 +58,17 @@ enum DailyLogDay {
     /// (local wall clock), or nil when the string is not exactly that —
     /// including valid-looking dates whose local time does not exist (DST gap)
     /// or does not re-format to itself.
-    static func date(fromTimestamp string: String) -> Date? {
-        let formatter = makeTimestampFormatter()
+    static func date(fromTimestamp string: String, timeZone: TimeZone = .current) -> Date? {
+        let formatter = makeTimestampFormatter(timeZone: timeZone)
         guard let parsed = formatter.date(from: string) else { return nil }
         guard formatter.string(from: parsed) == string else { return nil }
         return parsed
     }
 
-    private static func makeTimestampFormatter() -> DateFormatter {
+    private static func makeTimestampFormatter(timeZone: TimeZone) -> DateFormatter {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone.current
+        formatter.timeZone = timeZone
         formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
         formatter.isLenient = false
         return formatter

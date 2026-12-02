@@ -41,11 +41,14 @@ extension FrontmatterCodec {
     ///   nothing after the closing delimiter is parsed, reformatted, or dropped.
     /// - **Deadline**: written via `DeadlineDay`'s fixed UTC-noon mapping, so the
     ///   `yyyy-MM-dd` text can never shift with the process time zone.
-    public static func encode(task: TaskItem, body: String) -> String {
+    public static func encode(task: TaskItem, body: String) throws -> String {
         var lines: [String] = []
         lines.append("id: \(scalar(task.id.uuidString.lowercased()))")
         lines.append("title: \(scalar(task.title))")
         lines.append("status: \(scalar(task.status.rawValue))")
+        if let date = task.completedAt {
+            lines.append(try completionLine(date, status: task.status))
+        }
         lines.append("categories:")
         lines.append(contentsOf: task.categories.map { "  - \(scalar($0.name))" })
         if let project = task.project {
@@ -71,13 +74,13 @@ extension FrontmatterCodec {
         if let order = task.order {
             lines.append("order: \(order)")
         }
-        lines.append(contentsOf: subtaskLines(task.subtasks, atIndent: ""))
+        lines.append(contentsOf: try subtaskLines(task.subtasks, atIndent: ""))
         return "---\n" + lines.joined(separator: "\n") + "\n---\n" + body
     }
 
     /// Recursive subtask block: items are `- key: value` at the current indent,
     /// continuation fields two spaces deeper (matching the fixture layout).
-    private static func subtaskLines(_ subtasks: [SubtaskItem], atIndent indent: String) -> [String] {
+    private static func subtaskLines(_ subtasks: [SubtaskItem], atIndent indent: String) throws -> [String] {
         guard !subtasks.isEmpty else { return [] }
         var lines: [String] = ["\(indent)subtasks:"]
         let fieldIndent = indent + "  "
@@ -87,6 +90,9 @@ extension FrontmatterCodec {
             lines.append("\(itemIndent)- id: \(scalar(subtask.id.uuidString.lowercased()))")
             lines.append("\(textIndent)title: \(scalar(subtask.title))")
             lines.append("\(textIndent)status: \(scalar(subtask.status.rawValue))")
+            if let date = subtask.completedAt {
+                lines.append(textIndent + (try completionLine(date, status: subtask.status)))
+            }
             if let priority = subtask.priority {
                 lines.append("\(textIndent)priority: \(scalar(priority.rawValue))")
             }
@@ -99,9 +105,20 @@ extension FrontmatterCodec {
             if let notes = subtask.notes {
                 lines.append("\(textIndent)notes: \(scalar(notes))")
             }
-            lines.append(contentsOf: subtaskLines(subtask.children, atIndent: textIndent))
+            lines.append(contentsOf: try subtaskLines(subtask.children, atIndent: textIndent))
         }
         return lines
+    }
+
+    private static func completionLine(_ date: Date, status: TaskStatus) throws -> String {
+        let canonical = try CompletionInstant.validate(date) // no clock on codec/load
+        guard let text = CompletionInstant.string(from: canonical) else {
+            throw FrontmatterError.invalidDate(field: "completed_at", value: String(date.timeIntervalSince1970))
+        }
+        guard status == .done else {
+            throw FrontmatterError.inconsistentStatus(field: "completed_at", value: text, status: status)
+        }
+        return "completed_at: \"\(text)\""
     }
 
     /// Emits one scalar in canonical form (see the `encode(task:body:)` doc comment).

@@ -431,7 +431,7 @@ final class AppModelSessionStartRoutingTests: XCTestCase {
     /// `onAppear`-guarded assignment could be skipped entirely. The
     /// construction-time seed is immune: the sheet derives its selection
     /// when it is built.
-    func testUnfocusedAlarmFocusBackBreakEndPreselectsOnSessionStart()
+    func testUnfocusedAlarmFocusBackPreservesBreakThenExplicitEndPreselectsOnSessionStart()
         async throws
     {
         let taskID = UUID()
@@ -450,6 +450,10 @@ final class AppModelSessionStartRoutingTests: XCTestCase {
         NotificationCenter.default.post(
             name: NSApplication.didBecomeActiveNotification, object: nil)
         await alarmActionScheduler.fire()
+
+        XCTAssertTrue(model.isExpiryAlarmActive)
+        XCTAssertEqual(model.appPhase, .breakActive)
+        _ = await model.endBreak()
 
         XCTAssertEqual(
             model.appPhase, .sessionStart,

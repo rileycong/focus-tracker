@@ -15,6 +15,7 @@ public struct TaskItem: Identifiable, Hashable, Sendable, Codable {
     public var title: String
     public var categories: [Category]
     public var status: TaskStatus
+    public var completedAt: Date?
     public var project: Project?
     public var priority: Priority?
     public var effort: Effort?
@@ -34,6 +35,7 @@ public struct TaskItem: Identifiable, Hashable, Sendable, Codable {
         title: String,
         categories: [Category],
         status: TaskStatus = .toDo,
+        completedAt: Date? = nil,
         project: Project? = nil,
         priority: Priority? = nil,
         effort: Effort? = nil,
@@ -49,6 +51,7 @@ public struct TaskItem: Identifiable, Hashable, Sendable, Codable {
         self.title = title
         self.categories = categories
         self.status = status
+        self.completedAt = completedAt
         self.project = project
         self.priority = priority
         self.effort = effort

@@ -214,11 +214,11 @@ final class TaskOrderingTests: XCTestCase {
         for value in [0, 1, -3, 42, Int.max, Int.min] {
             let task = try TaskItem(
                 title: "T", categories: [Category(name: "C")], order: value)
-            let encoded = FrontmatterCodec.encode(task: task, body: "")
+            let encoded = try FrontmatterCodec.encode(task: task, body: "")
             XCTAssertTrue(encoded.contains("\norder: \(value)\n"), "missing key: \(encoded)")
             let parsed = try FrontmatterCodec.parseTask(encoded)
             XCTAssertEqual(parsed.order, value)
-            let encodedAgain = FrontmatterCodec.encode(task: parsed, body: "")
+            let encodedAgain = try FrontmatterCodec.encode(task: parsed, body: "")
             XCTAssertEqual(encodedAgain, encoded, "byte instability for order \(value)")
             XCTAssertEqual(try FrontmatterCodec.parseTask(encodedAgain).order, value)
         }
@@ -227,7 +227,7 @@ final class TaskOrderingTests: XCTestCase {
     func testAbsentOrderDecodesAsUnorderedAndKeyIsOmitted() throws {
         let task = try FrontmatterCodec.parseTask(fileText(yaml: baseYAML))
         XCTAssertNil(task.order)
-        let encoded = FrontmatterCodec.encode(task: task, body: "\nBody.\n")
+        let encoded = try FrontmatterCodec.encode(task: task, body: "\nBody.\n")
         XCTAssertFalse(encoded.contains("order"), "nil must never serialize: \(encoded)")
     }
 
@@ -235,7 +235,7 @@ final class TaskOrderingTests: XCTestCase {
         for variant in ["order:", "order: null", "order: ~"] {
             let task = try FrontmatterCodec.parseTask(fileText(yaml: baseYAML + "\n" + variant))
             XCTAssertNil(task.order, variant)
-            let encoded = FrontmatterCodec.encode(task: task, body: "\nBody.\n")
+            let encoded = try FrontmatterCodec.encode(task: task, body: "\nBody.\n")
             XCTAssertFalse(encoded.contains("order"), "\(variant) must not re-serialize")
         }
     }
@@ -286,7 +286,7 @@ final class TaskOrderingTests: XCTestCase {
             title: "Ordered", categories: [Category(name: "Planning")], status: .toDo,
             notes: "N", order: 3,
             subtasks: [SubtaskItem(title: "Sub", status: .toDo)])
-        let encoded = FrontmatterCodec.encode(task: task, body: "")
+        let encoded = try FrontmatterCodec.encode(task: task, body: "")
         let notesStart = try XCTUnwrap(encoded.range(of: "\nnotes: N\n")?.lowerBound)
         let orderStart = try XCTUnwrap(encoded.range(of: "\norder: 3\n")?.lowerBound)
         let subtasksStart = try XCTUnwrap(encoded.range(of: "\nsubtasks:\n")?.lowerBound)
@@ -299,7 +299,7 @@ final class TaskOrderingTests: XCTestCase {
             id: Self.testID, title: "Test task", categories: [Category(name: "Planning")],
             status: .toDo, notes: "Keep.")
         XCTAssertEqual(
-            FrontmatterCodec.encode(task: task, body: "\nBody.\n"),
+            try FrontmatterCodec.encode(task: task, body: "\nBody.\n"),
             "---\n"
                 + "id: \(Self.testIDString)\n"
                 + "title: Test task\n"

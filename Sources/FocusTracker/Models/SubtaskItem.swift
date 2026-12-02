@@ -11,6 +11,7 @@ public struct SubtaskItem: Identifiable, Hashable, Sendable, Codable {
     public let id: UUID
     public var title: String
     public var status: TaskStatus
+    public var completedAt: Date?
     public var priority: Priority?
     public var effort: Effort?
     public var deadline: Date?
@@ -21,6 +22,7 @@ public struct SubtaskItem: Identifiable, Hashable, Sendable, Codable {
         id: UUID = UUID(),
         title: String,
         status: TaskStatus = .toDo,
+        completedAt: Date? = nil,
         priority: Priority? = nil,
         effort: Effort? = nil,
         deadline: Date? = nil,
@@ -30,6 +32,7 @@ public struct SubtaskItem: Identifiable, Hashable, Sendable, Codable {
         self.id = id
         self.title = title
         self.status = status
+        self.completedAt = completedAt
         self.priority = priority
         self.effort = effort
         self.deadline = deadline
@@ -38,7 +41,7 @@ public struct SubtaskItem: Identifiable, Hashable, Sendable, Codable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, status, priority, effort, deadline, notes
+        case id, title, status, completedAt, priority, effort, deadline, notes
         case children = "subtasks"
     }
 }

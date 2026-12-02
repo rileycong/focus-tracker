@@ -90,9 +90,16 @@ public enum DailyLogError: Error, Equatable, Sendable, CustomStringConvertible {
     /// is preserved unchanged (vault/`Logs/` unavailable, permission denied,
     /// …) — never a crash, never a partial write.
     case writeFailed(AtomicFileWriterError)
+    /// #61 manual seam only. Day is the exact YYYY-MM-DD.md filename.
+    case sessionIDConflict(sessionID: UUID, day: String)
+    case dayChangedExternally(day: String)
 
     public var description: String {
         switch self {
+        case .sessionIDConflict(let id, let day):
+            return "session_id \(id) conflicts in day \(day) — nothing written"
+        case .dayChangedExternally(let day):
+            return "day \(day) changed externally — reload and retry"
         case .nonUTF8Encoded(let name):
             return "day file is not valid UTF-8, cannot parse: \(name)"
         case .malformedFrontmatter(let underlying):

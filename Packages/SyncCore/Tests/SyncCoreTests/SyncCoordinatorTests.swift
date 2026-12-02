@@ -339,6 +339,24 @@ final class SyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(lifebotOutcome.exitStatus, 0)
     }
 
+    func testResumingAfterNoOpVaultUpdatePreservesPendingWrite() async throws {
+        let fixture = try await SyncFixture.make()
+        defer { try? FileManager.default.removeItem(at: fixture.rootURL) }
+        let coordinator = makeCoordinator(fixture: fixture, debounceInterval: 1)
+        await coordinator.applyEnabled(true)
+        try fixture.writeVaultFile("pending.md")
+        await coordinator.noteVaultWrite()
+        await coordinator.pauseForVaultUpdate()
+
+        let enabledWhilePaused = await coordinator.isEnabled
+        XCTAssertFalse(enabledWhilePaused)
+        await coordinator.resumeAfterVaultUpdate(enabled: true, didWrite: false)
+        try await waitUntil("the paused write is pushed after resume") {
+            await fixture.remoteHas("Tasks/pending.md")
+        }
+        await coordinator.stop()
+    }
+
     func testCoalescingBurstWritesProduceExactlyOneCycle() async throws {
         let fixture = try await SyncFixture.make()
         let healthLog = SyncEventLog()

@@ -340,8 +340,8 @@ final class AppModelSyncTests: XCTestCase {
             try TaskItem(id: id, title: title, categories: [Category(name: "Admin")])
         }
 
-        func markdown(for task: TaskItem) -> String {
-            FrontmatterCodec.encode(task: task, body: "")
+        func markdown(for task: TaskItem) throws -> String {
+            try FrontmatterCodec.encode(task: task, body: "")
         }
 
         /// Writes a NEW schema-valid task file into the Lifebot's Tasks/.

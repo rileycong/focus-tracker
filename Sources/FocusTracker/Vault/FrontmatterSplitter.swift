@@ -27,7 +27,7 @@ extension FrontmatterCodec {
         var lineStart = text.startIndex
         var index = text.startIndex
         while index < text.endIndex {
-            if text[index] == "\n" {
+            if text[index] == "\n" || text[index] == "\r\n" {
                 let endAfterNewline = text.index(after: index)
                 lines.append((text[lineStart..<index], endAfterNewline))
                 lineStart = endAfterNewline

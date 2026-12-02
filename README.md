@@ -52,6 +52,17 @@ See [Apple's guidance](https://support.apple.com/en-us/102445).
 A damaged-app or malware warning is a reason to stop, not bypass security.
 These directions are documentation, not a claim that every OS flow was tested.
 
+## Software updates
+
+If you installed a version older than 2.0.3, use **Download for Mac** above to
+upgrade once. Quit Focus Tracker and replace the copy in Applications.
+
+Open **Focus Tracker → Software Updates** to check manually or change your
+preferences. Automatic checks are on by default. Automatic installation is
+off until you enable it. A prepared update normally installs when you quit.
+Turning off automatic installation applies to future downloads. An update
+that is already prepared may still install when you quit.
+
 ## First run
 
 Choose **Create a new vault** for a fresh folder, or **Choose Existing Vault…**

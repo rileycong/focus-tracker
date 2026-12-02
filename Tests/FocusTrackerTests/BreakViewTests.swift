@@ -15,10 +15,11 @@ final class BreakViewTests: XCTestCase {
             "the running-break control keeps its #23 wording")
     }
 
-    func testPostExpiryLabelReadsStartNextSession() {
+    func testPostExpiryLabelExplicitlyAcknowledgesAlarm() {
         XCTAssertEqual(
-            BreakView.postExpiryLabel, "Start next session",
-            "the post-expiry control describes the #34 `.sessionStart` routing, not the stale \"Back to tasks\"")
+            BreakView.postExpiryLabel, "Stop alarm")
+        XCTAssertEqual(BreakView.acknowledgmentHint,
+                       "End the break and open the next-session picker.")
     }
 
     func testLabelsAreDistinctAndNonEmpty() {

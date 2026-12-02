@@ -286,7 +286,7 @@ final class InboxImportTests: XCTestCase {
             encoding: .utf8)
         XCTAssertEqual(
             fileText,
-            FrontmatterCodec.encode(
+            try FrontmatterCodec.encode(
                 task: imported, body: "\n\nGroceries.\n"),
             "the import writes the draft body verbatim after the fixture-style separator")
 
@@ -311,7 +311,7 @@ final class InboxImportTests: XCTestCase {
             encoding: .utf8)
         XCTAssertEqual(
             fileText,
-            FrontmatterCodec.encode(
+            try FrontmatterCodec.encode(
                 task: imported, body: "\nPlain body only.\n"),
             "filename-titled drafts carry the ENTIRE content as the body")
         XCTAssertFalse(
@@ -364,7 +364,7 @@ final class InboxImportTests: XCTestCase {
             encoding: .utf8)
         XCTAssertEqual(
             fileText,
-            FrontmatterCodec.encode(task: imported, body: ""),
+            try FrontmatterCodec.encode(task: imported, body: ""),
             "an empty remainder keeps today's no-body create shape")
     }
 
@@ -613,7 +613,7 @@ final class InboxImportTests: XCTestCase {
             encoding: .utf8)
         XCTAssertEqual(
             fileText,
-            FrontmatterCodec.encode(task: task, body: "\nSome body."))
+            try FrontmatterCodec.encode(task: task, body: "\nSome body."))
         XCTAssertTrue(
             fileText.hasSuffix("---\n\nSome body."),
             "the fixture-style blank line then the body, verbatim, after ---")
@@ -654,7 +654,7 @@ final class InboxImportTests: XCTestCase {
             encoding: .utf8)
         XCTAssertEqual(
             fileText,
-            FrontmatterCodec.encode(task: task, body: ""),
+            try FrontmatterCodec.encode(task: task, body: ""),
             "the defaulted parameter keeps the pinned #7 empty-body create unchanged")
     }
 

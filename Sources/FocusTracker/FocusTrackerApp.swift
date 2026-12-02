@@ -3,24 +3,51 @@ import SwiftUI
 @main
 struct FocusTrackerApp: App {
     @State private var model: AppModel
+    @State private var workspace: TaskWorkspaceNavigation
+    @State private var keyboardBindings: AppKeyboardBindings
+    @State private var showsKeyboardShortcuts = false
     @State private var windowPresentation: MainWindowPresentationController
+    private let updates: AppUpdates?
     @NSApplicationDelegateAdaptor(FocusTrackerAppDelegate.self)
     private var appDelegate: FocusTrackerAppDelegate
 
     init() {
+        let diagnostic: BreakExpiryAlarmDemo.Configuration?
+        let manualDiagnostic: ManualSessionDiagnostic.Configuration?
+        do {
+            manualDiagnostic = try ManualSessionDiagnostic.configurationIfRequested()
+            diagnostic = try BreakExpiryAlarmDemo.configurationIfRequested()
+        } catch {
+            // Diagnostic configuration must never fall back to the real vault.
+            FileHandle.standardError.write(Data("Break diagnostic configuration failed: \(error)\n".utf8))
+            exit(2)
+        }
         let settings: AppSettings
         do {
-            settings = try AppSettings(suiteName: AppSettings.defaultSuiteName)
+            settings = try manualDiagnostic?.settings ?? diagnostic?.settings ?? AppSettings(suiteName: AppSettings.defaultSuiteName)
         } catch {
             settings = AppSettings(defaults: .standard)
         }
+        updates = AppUpdates.shouldStart ? AppUpdates() : nil
         // Issue #44 amendment: when the collapse/restore harness runs, its
         // launch-lifecycle telemetry must be installed at APP-INIT — before
         // the SwiftUI scene exists — or a scene that never presents would
         // also never explain itself.
         AutoCollapseDemo.installEarlyTelemetryIfRequested()
-        let model = AppModel(settings: settings)
+        let model = AppModel(
+            settings: settings,
+            persistenceDirectory: manualDiagnostic?.persistence ?? diagnostic?.persistence ?? FileActiveSessionPersistence.defaultDirectory,
+            expiryAlarm: diagnostic?.alarm)
+        if let manualDiagnostic {
+            do { try model.installManualSessionDiagnosticStores(tasks: manualDiagnostic.tasks, logs: manualDiagnostic.logs) }
+            catch {
+                FileHandle.standardError.write(Data("Manual diagnostic configuration failed: \(error)\n".utf8))
+                exit(2)
+            }
+        }
         _model = State(initialValue: model)
+        _workspace = State(initialValue: TaskWorkspaceNavigation(settings: settings))
+        _keyboardBindings = State(initialValue: settings.makeKeyboardBindings())
         // Issue #44 amendment 2: production defers each transition step
         // one main-queue tick, so the controller's seam firing lands
         // AFTER the SwiftUI transaction's own window-geometry pass. The
@@ -36,6 +63,10 @@ struct FocusTrackerApp: App {
                 transitionScheduler: NextTickMainWindowTransitionScheduler()))
         appDelegate.snapshotSave = { [weak model] in
             model?.saveActiveSessionSnapshotForTermination()
+        }
+        appDelegate.alarmCleanup = { [weak model] in
+            model?.stopExpiryAlarmForTermination()
+            BreakExpiryAlarmDemo.didCleanUpForTermination()
         }
         // Issue #49: the quit flush — AFTER the #30 snapshot save (the
         // delegate orders the two), the sync coordinator pushes the
@@ -53,7 +84,7 @@ struct FocusTrackerApp: App {
             Group {
                 switch model.appPhase {
                 case .tasksView:
-                    TasksView(model: model)
+                    TasksView(model: model, workspace: workspace, keyboardBindings: keyboardBindings)
                 case .timerView(let context):
                     if model.isMiniTimerActive {
                         MiniTimerView(context: context, model: model)
@@ -80,10 +111,11 @@ struct FocusTrackerApp: App {
                         BreakView(model: model)
                     }
                 case .sessionStart:
-                    TasksView(model: model)
+                    TasksView(model: model, workspace: workspace, keyboardBindings: keyboardBindings)
                         .sheet(isPresented: .constant(true)) {
                             SessionStartView(
                                 tasks: model.tasks,
+                                catalog: TaskWorkspaceCatalog(tasks: model.tasks, hierarchy: model.taskHierarchy),
                                 knownCategoryNames: TaskFormState
                                     .knownCategoryNames(in: model.tasks),
                                 preselectedTargetID: model.lastSessionTargetID,
@@ -100,7 +132,7 @@ struct FocusTrackerApp: App {
                                 onCancel: { model.cancelSessionStart() })
                         }
                 case .recoveryPrompt(let snapshot, let context):
-                    TasksView(model: model)
+                    TasksView(model: model, workspace: workspace, keyboardBindings: keyboardBindings)
                         .sheet(isPresented: .constant(true)) {
                             RecoveryPromptView(
                                 snapshot: snapshot, context: context, model: model)
@@ -118,10 +150,11 @@ struct FocusTrackerApp: App {
             // a TasksView-local switcher sheet could not present over any
             // of them. It presents the shared `ChooseVaultView` (the #26
             // choose-existing flow) in its sheet variant.
+            .sheet(isPresented: $showsKeyboardShortcuts) {
+                KeyboardShortcutsView(bindings: keyboardBindings)
+            }
             .sheet(isPresented: vaultSwitcherPresentation) {
                 ChooseVaultView(model: model, context: .switcherSheet)
-                    .padding(DesignTokens.spacingL)
-                    .frame(maxWidth: 460)
             }
             // Issue #49: the ONE app-shell sync-settings sheet — the #45
             // precedent exactly (additive model request flag, cleared by
@@ -132,8 +165,6 @@ struct FocusTrackerApp: App {
             // single-window discipline).
             .sheet(isPresented: syncSheetPresentation) {
                 SyncVaultSettingsView(model: model)
-                    .padding(DesignTokens.spacingL)
-                    .frame(maxWidth: 460)
             }
             .overlay(alignment: .bottom) {
                 if let warning = model.pendingBreakLogWarning {
@@ -171,16 +202,28 @@ struct FocusTrackerApp: App {
             }
             .task {
                 await model.bootstrap()
+                await BreakExpiryAlarmDemo.runIfNeeded(model: model)
                 await AutoCollapseDemo.runIfNeeded(model: model)
             }
+            .onChange(of: model.taskWriteContext) { _, _ in workspace.reset() }
             .onChange(of: model.appPhase) { _, _ in syncWindowPresentation() }
             .onChange(of: model.isMiniTimerActive) { _, _ in syncWindowPresentation() }
             .onChange(of: model.isMiniBreakActive) { _, _ in syncWindowPresentation() }
             .preferredColorScheme(.dark)
         }
+        .defaultSize(width: 1180, height: 760)
+        .windowToolbarStyle(.unified(showsTitle: false))
         // Issue #45: the top-level Vault menu (the pinned primary
         // placement — a `CommandMenu`, the app's first `.commands` block).
         .commands {
+            FocusTrackerKeyboardMenu(bindings: keyboardBindings, blocked: keyboardCommandsBlocked)
+            CommandGroup(after: .appSettings) {
+                Button("Keyboard Shortcuts…") { showsKeyboardShortcuts = true }
+                    .disabled(!canOpenKeyboardShortcuts || showsKeyboardShortcuts)
+                if let updates {
+                    AppUpdateCommands(updates: updates)
+                }
+            }
             CommandMenu("Vault") {
                 // The disabled current-path line — the discoverability
                 // primary (from `model.vaultURL`; the pinned "No vault
@@ -201,34 +244,27 @@ struct FocusTrackerApp: App {
                     model.requestVaultSwitch()
                 }
                 .keyboardShortcut("v", modifiers: [.command, .shift])
-                .disabled(!model.isVaultSwitcherEnabled)
+                .disabled(!model.isVaultSwitcherEnabled || keyboardCommandsBlocked)
+                .help(model.manualSessionRequest == nil ? "Choose another vault" : "Finish or close Log Past Session before changing the vault.")
                 Divider()
                 // Issue #49: the ONE new Vault-menu item — "Sync Vault…"
                 // opens the ONE compact settings sheet (the #45 precedent).
                 Button("Sync Vault…") {
                     model.requestSyncSheet()
                 }
-                Divider()
-                // Issue #50 (FocusVault FT-2): the Inbox draft import item.
-                // Label = the model's pure derivation over the live counts
-                // — the EXACT pinned strings "Import Inbox Drafts (N)" /
-                // "Import Inbox Drafts (N, M problems)" (the #45/#49
-                // wording-derivation precedent; tests assert the strings,
-                // the menu never re-implements them). The action is
-                // pull-before-import (the #49 [Pull triggers] seam) then
-                // the import, async OFF the interaction path (the importer
-                // actor + the store actor own the I/O — the timer UI never
-                // blocks). Enabled whenever a vault is configured — even
-                // N=0, where the action doubles as an honest rescan;
-                // disabled only while unconfigured. NO toast/banner/
-                // animation (the pinned do-not-shows): the imported task
-                // simply appears in the list.
-                Button(model.inboxImportMenuItemLabel) {
-                    Task { await model.importInboxDrafts() }
-                }
-                .disabled(!model.isInboxImportEnabled)
+                .disabled(keyboardCommandsBlocked)
+
             }
         }
+    }
+
+    private var keyboardCommandsBlocked: Bool {
+        showsKeyboardShortcuts || model.isVaultSwitcherRequested || model.isSyncSheetRequested
+    }
+
+    private var canOpenKeyboardShortcuts: Bool {
+        guard case .tasksView = model.appPhase else { return false }
+        return !keyboardCommandsBlocked && !model.isTaskModalPresented && model.manualSessionRequest == nil
     }
 
     /// The vault-switcher sheet binding (issue #45): presented exactly

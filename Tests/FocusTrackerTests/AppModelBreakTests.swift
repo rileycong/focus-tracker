@@ -398,7 +398,7 @@ final class AppModelBreakTests: XCTestCase {
             "ended_at − started_at == duration exactly (the #11 invariant)")
     }
 
-    func testFocusedBreakExpiryKeepsBannerPathWithoutAlarm() async throws {
+    func testFocusedBreakExpiryKeepsBannerAndAlarmsUntilAcknowledgment() async throws {
         let taskID = UUID()
         try writeTaskFile("Focused break task", id: taskID, in: vaultURL)
         let model = await makeConfiguredModel()
@@ -412,11 +412,12 @@ final class AppModelBreakTests: XCTestCase {
         XCTAssertTrue(model.isBreakExpired)
         XCTAssertTrue(model.isBreakActive, "focused expiry keeps the in-app banner path")
         XCTAssertEqual(model.appPhase, .breakActive)
-        XCTAssertFalse(model.isExpiryAlarmActive)
-        XCTAssertEqual(beeps.count, 0)
+        XCTAssertTrue(model.isExpiryAlarmActive)
+        XCTAssertEqual(beeps.count, 1)
+        _ = await model.endBreak()
     }
 
-    func testUnfocusedBreakExpiryAlarmsThenFocusBackLogsExpiryAndRoutes() async throws {
+    func testUnfocusedBreakExpiryFocusBackDoesNothingThenAcknowledgmentLogsAndRoutes() async throws {
         let taskID = UUID()
         try writeTaskFile("Alarm break task", id: taskID, in: vaultURL)
         let model = await makeConfiguredModel()
@@ -435,6 +436,13 @@ final class AppModelBreakTests: XCTestCase {
         NotificationCenter.default.post(
             name: NSApplication.didBecomeActiveNotification, object: nil)
         await alarmActionScheduler.fire()
+
+        XCTAssertTrue(model.isExpiryAlarmActive)
+        XCTAssertTrue(model.isBreakActive)
+        XCTAssertEqual(model.appPhase, .breakActive)
+        let before = try await DailyLogStore(vaultURL: vaultURL).readDay(for: clock.wallClockNow)
+        XCTAssertEqual(before.breaks, [])
+        _ = await model.endBreak()
 
         XCTAssertFalse(model.isExpiryAlarmActive)
         XCTAssertFalse(model.isBreakActive)

@@ -54,8 +54,9 @@ struct EndOfSessionModalView: View {
     @State private var showsDiscardConfirmation = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.spacingL) {
+        VStack(alignment: .leading, spacing: 16) {
             header
+            Divider()
             completedSection
             ratingSection(title: "Focus level", selection: $form.focusRating)
             ratingSection(title: "Energy level", selection: $form.energyRating)
@@ -94,15 +95,20 @@ struct EndOfSessionModalView: View {
                 // the bordered style the flow's other non-destructive
                 // controls use). Always enabled: Cancel is valid in every
                 // modal state, including a failed append.
-                Button("Cancel", action: cancel)
+                Button("Back to Timer", action: cancel)
+                    .accessibilityLabel("Cancel")
                     .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("Save session", action: submit)
                     .buttonStyle(.borderedProminent)
+                    .tint(DesignTokens.focusRing.opacity(0.65))
                     .disabled(!form.isSubmittable)
             }
         }
+        .font(WorkspaceTypography.font(14))
         .padding(DesignTokens.spacingL)
-        .frame(width: 420)
+        .frame(width: 460)
+        .background(DesignTokens.background)
     }
 
     // MARK: - Pieces (§12.1–§12.4, in order)
@@ -110,13 +116,12 @@ struct EndOfSessionModalView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: DesignTokens.spacingXS) {
             Text("Session complete")
-                .font(DesignTokens.titleFont)
+                .font(WorkspaceTypography.font(26, emphasized: true))
+                .accessibilityAddTraits(.isHeader)
             Text(displayTitle)
-                .font(DesignTokens.statusGroupFont)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .lineLimit(2)
             Text("\(result.focusedDuration) min focused")
-                .font(DesignTokens.annotationFont)
+                .font(DesignTokens.sessionSupportingFont)
                 .foregroundStyle(.secondary)
         }
     }
@@ -133,16 +138,13 @@ struct EndOfSessionModalView: View {
     /// §12.1: Yes/No selectable buttons, no default (the pure state's
     /// optional `completedChoice` stays `nil` until one is picked).
     private var completedSection: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.spacingS) {
+        HStack(spacing: 10) {
             Text("Completed task?")
-                .font(DesignTokens.statusGroupFont)
-            HStack(spacing: DesignTokens.spacingS) {
-                choiceButton("Yes", selected: form.completedChoice == .yes) {
-                    form.completedChoice = .yes
-                }
-                choiceButton("No", selected: form.completedChoice == .no) {
-                    form.completedChoice = .no
-                }
+            SessionChoiceChip(title: "Yes", selected: form.completedChoice == .yes) {
+                form.completedChoice = .yes
+            }
+            SessionChoiceChip(title: "No", selected: form.completedChoice == .no) {
+                form.completedChoice = .no
             }
         }
     }
@@ -151,12 +153,12 @@ struct EndOfSessionModalView: View {
     private func ratingSection(title: String, selection: Binding<Int?>) -> some View {
         VStack(alignment: .leading, spacing: DesignTokens.spacingS) {
             Text(title)
-                .font(DesignTokens.statusGroupFont)
             HStack(spacing: DesignTokens.spacingS) {
                 ForEach(EndOfSessionFormState.ratingRange, id: \.self) { value in
-                    choiceButton("\(value)", selected: selection.wrappedValue == value) {
+                    SessionChoiceChip(title: "\(value)", selected: selection.wrappedValue == value) {
                         selection.wrappedValue = value
                     }
+                    .accessibilityLabel("\(title) \(value)")
                 }
             }
         }
@@ -166,33 +168,13 @@ struct EndOfSessionModalView: View {
     private var notesSection: some View {
         VStack(alignment: .leading, spacing: DesignTokens.spacingS) {
             Text("Notes")
-                .font(DesignTokens.statusGroupFont)
             TextField(
-                "Optional — anything worth remembering",
+                "Optional notes",
                 text: $form.notes,
                 axis: .vertical)
                 .textFieldStyle(.roundedBorder)
                 .lineLimit(2...4)
         }
-    }
-
-    /// A selectable pill button (§12's "selectable buttons"): the neutral
-    /// chip surface when unselected, the app's selection wash when chosen.
-    private func choiceButton(
-        _ label: String, selected: Bool, action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(DesignTokens.statusGroupFont)
-                .padding(.horizontal, DesignTokens.spacingM)
-                .padding(.vertical, DesignTokens.spacingXS)
-                .background(
-                    selected
-                        ? DesignTokens.selectionBackground
-                        : DesignTokens.chipBackground)
-                .cornerRadius(DesignTokens.cornerRadius)
-        }
-        .buttonStyle(.plain)
     }
 
     // MARK: - Submission

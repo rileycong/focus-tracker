@@ -330,8 +330,8 @@ final class AppModelMiniBreakTests: XCTestCase {
         model.evaluateBreakExpiry()
         XCTAssertTrue(model.isBreakExpired)
         XCTAssertEqual(model.breakRemainingSeconds, 0, "the compact countdown's 0:00 source")
-        XCTAssertFalse(model.isExpiryAlarmActive, "focused expiry never alarms")
-        XCTAssertEqual(beeps.count, 0)
+        XCTAssertTrue(model.isExpiryAlarmActive, "#60 focused expiry alarms too")
+        XCTAssertEqual(beeps.count, 1)
         XCTAssertTrue(model.isMiniBreakActive, "the compact surface stays up at expiry")
         XCTAssertEqual(model.appPhase, .breakActive)
 
@@ -374,7 +374,7 @@ final class AppModelMiniBreakTests: XCTestCase {
         XCTAssertNotNil(model.pendingBreakLogWarning)
     }
 
-    func testUnfocusedExpiryWhileCompactShakesThenFocusBackClearsFlagAndRoutes() async throws {
+    func testUnfocusedExpiryWhileCompactFocusBackPreservesAlarmThenAcknowledgmentRoutes() async throws {
         let taskID = UUID()
         try writeTaskFile("Unfocused expiry mini task", id: taskID)
         let model = await makeConfiguredModel()
@@ -399,6 +399,13 @@ final class AppModelMiniBreakTests: XCTestCase {
         NotificationCenter.default.post(
             name: NSApplication.didBecomeActiveNotification, object: nil)
         await alarmActionScheduler.fire()
+
+        XCTAssertTrue(model.isExpiryAlarmActive)
+        XCTAssertTrue(model.isMiniBreakActive)
+        XCTAssertEqual(model.appPhase, .breakActive)
+        let before = try await DailyLogStore(vaultURL: vaultURL).readDay(for: clock.wallClockNow)
+        XCTAssertEqual(before.breaks, [])
+        _ = await model.endBreak()
 
         XCTAssertFalse(model.isExpiryAlarmActive)
         XCTAssertFalse(model.isBreakActive)

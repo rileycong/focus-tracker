@@ -27,4 +27,5 @@ public enum FrontmatterError: Error, Equatable, Sendable {
     case invalidEnumValue(field: String, value: String)
     /// A value that is not exactly a `yyyy-MM-dd` calendar date (en_US_POSIX).
     case invalidDate(field: String, value: String)
+    case inconsistentStatus(field: String, value: String, status: TaskStatus)
 }

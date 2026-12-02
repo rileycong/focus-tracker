@@ -72,20 +72,12 @@ import Foundation
 /// is needed at call sites (`vaultURL`).
 ///
 /// **Layout rules (documented):**
-/// - Only entries directly inside `Tasks/` are considered. The `.md` extension
-///   is matched case-insensitively (APFS is commonly case-insensitive, and a
-///   silently ignored `TASK.MD` would be silent data loss, PRD §18).
-/// - **Subdirectories inside `Tasks/` are ignored, with a non-fatal warning**
-///   (`VaultStoreError.subdirectoryIgnored`). The schema is flat — one Markdown
-///   file per top-level task, nested subtasks inside the parent file — so
-///   recursion has no defined meaning; stray directories are surfaced instead
-///   of silently dropped. Non-Markdown files (and dotfiles such as `.DS_Store`)
-///   are ignored silently.
-/// - Files are processed in filename-sorted order (Swift `String` `<` on the
-///   last path component), so the task list is deterministic for identical
-///   vault contents. Successful writes preserve that order in the in-memory
-///   inventory without a reload (create inserts at the sorted position,
-///   rename repositions).
+/// - Task files can live directly in Tasks/ or in the Tasks/ bucket of a
+///   Space or Project. Scope pages sit alongside these buckets.
+/// - Markdown extensions are case-insensitive. Unknown directories produce
+///   warnings, and symlinks never resolve into another directory.
+/// - Relative task paths determine inventory order. Updates and renames use
+///   the path recorded at load, so folder tasks stay in their own buckets.
 ///
 /// **Duplicates (documented):** when two files declare the same top-level task
 /// ID, the first file in the filename-sorted processing order wins and the
@@ -206,7 +198,7 @@ public actor VaultStore {
 
     /// The file-system writer used for every write operation (consumed
     /// as-is from #5).
-    private let fileWriter = AtomicFileWriter()
+    private let fileWriter: AtomicFileWriter
 
     /// Upper bound for the create-collision probe: the slug plus at most this
     /// many `-2`, `-3`, … suffixed candidates are probed before the create
@@ -222,7 +214,15 @@ public actor VaultStore {
     ///   can debounce-commit-push. DEFAULTED nil: zero existing call-site
     ///   or test changes; `AppModel` passes the closure at construction.
     public init(vaultURL: URL, onVaultWrite: (@Sendable () -> Void)? = nil) {
+        self.init(vaultURL: vaultURL, fileWriter: AtomicFileWriter(), onVaultWrite: onVaultWrite)
+    }
+
+    /// Internal injection of #5's existing temp/fsync/rename observation seam.
+    /// Tests can count physical writes independently of the sync callback;
+    /// production still uses the identical hook-free AtomicFileWriter above.
+    init(vaultURL: URL, fileWriter: AtomicFileWriter, onVaultWrite: (@Sendable () -> Void)? = nil) {
         self.vaultURL = vaultURL
+        self.fileWriter = fileWriter
         self.onVaultWrite = onVaultWrite
     }
 
@@ -260,7 +260,454 @@ public actor VaultStore {
             return finish(.tasksDirectoryMissing(path: vaultURL))
         }
 
-        return finish(.loaded(readInventory(from: tasksDirectory)))
+        let scan = readInventory(from: tasksDirectory)
+        // Adopt the write baseline only on a normal task load.
+        fileNameByTaskID = scan.fileNames
+        recordedBytesByTaskID = scan.bytes
+        bodyByTaskID = scan.bodies
+        return finish(.loaded(scan.inventory))
+    }
+
+    // MARK: - Hierarchy catalog (independent of task writes)
+
+    func loadTaskWorkspace() -> (LoadState, Result<VaultHierarchySnapshot?, Error>) {
+        let state = load()
+        guard case .loaded = state else { return (state, .success(nil)) }
+        return (state, Result { try loadHierarchy() })
+    }
+
+    func loadHierarchy() throws -> VaultHierarchySnapshot {
+        try VaultHierarchyFile(tasksDirectory: tasksDirectory).load()
+    }
+
+    @discardableResult
+    func saveHierarchy(
+        _ hierarchy: VaultHierarchy, replacing snapshot: VaultHierarchySnapshot,
+        checkingSource: () throws -> Void = {}
+    ) throws -> VaultHierarchySnapshot {
+        do {
+            let file = VaultHierarchyFile(tasksDirectory: tasksDirectory)
+            guard let saved = try file.save(hierarchy, replacing: snapshot, using: fileWriter, checkingSource: checkingSource) else {
+                return snapshot
+            }
+            onVaultWrite?()
+            return saved
+        } catch let error as AtomicFileWriterError {
+            throw VaultStoreError.writeFailed(error)
+        }
+    }
+
+    func editWorkspaceHierarchy(
+        _ edit: WorkspaceHierarchyEdit, replacing snapshot: VaultHierarchySnapshot
+    ) throws -> VaultHierarchySnapshot {
+        var hierarchy = snapshot.hierarchy
+        func name(_ input: String) throws -> String {
+            let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { throw WorkspaceHierarchyEditError.emptyName }
+            return trimmed
+        }
+        func requireSpace(_ id: UUID) throws {
+            guard hierarchy.spaces.contains(where: { $0.id == id }) else {
+                throw WorkspaceHierarchyEditError.missingSpace(id)
+            }
+        }
+
+        func projectIndex(_ id: UUID) throws -> Int {
+            if let index = hierarchy.projects.firstIndex(where: { $0.id == id }) { return index }
+            // Materialize the legacy project using the browser's stable ID.
+            let inventory = try readLegacyProjectSources().tasks
+            let catalog = TaskWorkspaceCatalog(tasks: inventory, hierarchy: hierarchy)
+            guard let project = catalog.projects.first(where: { $0.id == id }) else {
+                throw WorkspaceHierarchyEditError.missingProject(id)
+            }
+            hierarchy.projects.append(project)
+            return hierarchy.projects.count - 1
+        }
+
+        var placementTaskFile: (UUID, String)?
+        var projectDeletionSources: [String: Data]?
+        switch edit {
+        case .createSpace(let input, let icon):
+            hierarchy.spaces.append(SpaceRecord(name: try name(input), icon: icon))
+        case .renameSpace(let id, let input), .editSpace(let id, let input, _):
+            guard let index = hierarchy.spaces.firstIndex(where: { $0.id == id }) else {
+                throw WorkspaceHierarchyEditError.missingSpace(id)
+            }
+            hierarchy.spaces[index].name = try name(input)
+            if case .editSpace(_, _, let icon) = edit {
+                hierarchy.spaces[index].icon = icon
+            }
+        case .deleteSpace(let id):
+            try requireSpace(id)
+            hierarchy.spaces.removeAll { $0.id == id }
+            for index in hierarchy.projects.indices where hierarchy.projects[index].spaceID == id {
+                hierarchy.projects[index].spaceID = nil
+            }
+            for index in hierarchy.placements.indices where hierarchy.placements[index].spaceID == id {
+                hierarchy.placements[index].spaceID = nil
+            }
+        case .createProject(let input, let spaceID):
+            try requireSpace(spaceID)
+            hierarchy.projects.append(ProjectRecord(name: try name(input), spaceID: spaceID))
+        case .editProject(let id, let input, let spaceID):
+            if let spaceID { try requireSpace(spaceID) }
+            let newName = try name(input)
+            let index = try projectIndex(id)
+            hierarchy.projects[index].name = newName
+            hierarchy.projects[index].spaceID = spaceID
+        case .deleteProject(let id):
+            let sources = try readLegacyProjectSources()
+            let catalog = TaskWorkspaceCatalog(tasks: sources.tasks, hierarchy: hierarchy)
+            guard let project = catalog.projects.first(where: { $0.id == id }) else {
+                throw WorkspaceHierarchyEditError.missingProject(id)
+            }
+            projectDeletionSources = sources.files
+            let taskIDs = Set(hierarchy.placements.filter { $0.projectID == id }.map(\.taskID))
+                .union(catalog.membershipByTaskID.compactMap { taskID, membership in
+                    if case .project(let projectID, _) = membership, projectID == id { return taskID }
+                    return nil
+                })
+            hierarchy.projects.removeAll { $0.id == id }
+            hierarchy.placements.removeAll { taskIDs.contains($0.taskID) }
+            // Explicit placement prevents a legacy frontmatter project from reappearing.
+            hierarchy.placements += taskIDs.sorted { $0.uuidString < $1.uuidString }.map {
+                TaskPlacementRecord(taskID: $0, spaceID: project.spaceID)
+            }
+        case .placeTask(let taskID, let destination):
+            let fileName = try resolveFileName(for: taskID)
+            try verifyUnchanged(taskID: taskID, fileName: fileName)
+            placementTaskFile = (taskID, fileName)
+            var placement = TaskPlacementRecord(taskID: taskID)
+            switch destination {
+            case .unassigned: break
+            case .space(let id):
+                try requireSpace(id)
+                placement.spaceID = id
+            case .project(let id):
+                _ = try projectIndex(id)
+                placement.projectID = id
+            }
+            let existing = hierarchy.placements.filter { $0.taskID == taskID }
+            if existing != [placement] {
+                hierarchy.placements.removeAll { $0.taskID == taskID }
+                hierarchy.placements.append(placement)
+            }
+        }
+        return try saveHierarchy(hierarchy, replacing: snapshot) {
+            if let projectDeletionSources, try readLegacyProjectSources().files != projectDeletionSources {
+                throw VaultHierarchyError.staleTaskInventory
+            }
+            if let (taskID, fileName) = placementTaskFile {
+                try verifyUnchanged(taskID: taskID, fileName: fileName)
+            }
+        }
+    }
+
+    func reorderWorkspaceRoots(_ ids: [UUID], expected: [TaskItem],
+                               replacing snapshot: VaultHierarchySnapshot) throws {
+        guard ids.count == expected.count, Set(ids) == Set(expected.map(\.id)) else {
+            throw VaultHierarchyError.staleTaskInventory
+        }
+        var hierarchy = snapshot.hierarchy
+        hierarchy.rootOrder = ids
+        _ = try saveHierarchy(hierarchy, replacing: snapshot) {
+            guard readInventory(from: tasksDirectory).inventory.tasks == expected else {
+                throw VaultHierarchyError.staleTaskInventory
+            }
+        }
+    }
+
+    func renameLegacyProject(from oldName: String, to newName: String) throws -> Bool {
+        let snapshot = try loadHierarchy()
+        if let project = snapshot.hierarchy.projects.first(where: { $0.legacyProjectName == oldName }) {
+            _ = try editWorkspaceHierarchy(.editProject(project.id, name: newName, spaceID: project.spaceID),
+                                           replacing: snapshot)
+            return true
+        }
+        let matching = tasks.filter { $0.project?.name == oldName }
+        for task in matching {
+            var updated = task
+            updated.project = Project(name: newName)
+            _ = try update(updated)
+        }
+        return false
+    }
+
+    func workspaceMarkdown(taskID: UUID, subtaskID: UUID?) throws -> TaskMarkdownDraft {
+        let fileName = try resolveFileName(for: taskID)
+        try verifyUnchanged(taskID: taskID, fileName: fileName)
+        if let subtaskID {
+            guard let task = tasks.first(where: { $0.id == taskID }), task.chain(to: subtaskID) != nil else {
+                throw VaultStoreError.unknownSubtaskID(subtaskID: subtaskID, parentTaskID: taskID)
+            }
+            guard !task.duplicateSubtaskIDs.contains(subtaskID) else {
+                throw TaskMarkdownError.ambiguousSubtask(subtaskID)
+            }
+        }
+        guard let revision = recordedBytesByTaskID[taskID], let body = bodyByTaskID[taskID] else {
+            throw TaskMarkdownError.unreadableBody
+        }
+        let document = try TaskMarkdown(body: body)
+        return TaskMarkdownDraft(taskID: taskID, subtaskID: subtaskID, fileName: fileName,
+                                 revision: revision, markdown: document.description(for: subtaskID))
+    }
+
+    func saveWorkspaceMarkdown(_ markdown: String, replacing draft: TaskMarkdownDraft) throws {
+        let current = try workspaceMarkdown(taskID: draft.taskID, subtaskID: draft.subtaskID)
+        guard current.fileName == draft.fileName, current.revision == draft.revision else {
+            throw VaultStoreError.vaultChangedExternally(id: draft.taskID, fileName: draft.fileName)
+        }
+        guard !markdown.utf8.elementsEqual(draft.markdown.utf8) else { return }
+        guard let oldBody = bodyByTaskID[draft.taskID] else { throw TaskMarkdownError.unreadableBody }
+        let oldBodyBytes = Data(oldBody.utf8)
+        guard current.revision.suffix(oldBodyBytes.count).elementsEqual(oldBodyBytes) else {
+            throw TaskMarkdownError.unreadableBody
+        }
+        var document = try TaskMarkdown(body: oldBody)
+        try document.setDescription(markdown, for: draft.subtaskID)
+        let body = document.body
+        let target = tasksDirectory.appendingPathComponent(draft.fileName, isDirectory: false)
+        var data = current.revision.dropLast(oldBodyBytes.count)
+        if !body.isEmpty, data.last != 10 { data.append(10) }
+        data.append(contentsOf: body.utf8)
+        try performWriterOperation {
+            try fileWriter.write(data, to: target, createOnly: false) {
+                try verifyUnchanged(taskID: draft.taskID, fileName: draft.fileName)
+            }
+        }
+        recordedBytesByTaskID[draft.taskID] = data
+        bodyByTaskID[draft.taskID] = body
+    }
+
+    func formBody(
+        _ markdown: TaskEditorMarkdown?, taskID: UUID, subtaskID: UUID?, creating: Bool
+    ) throws -> String? {
+        guard let markdown else { return nil }
+        let description: String
+        switch markdown {
+        case .create(let text):
+            guard creating else { throw VaultStoreError.staleFormSource(id: taskID) }
+            if text.isEmpty { return nil }
+            description = text
+        case .edit(let text, let draft):
+            guard !creating, taskID == draft.taskID, subtaskID == draft.subtaskID else {
+                throw VaultStoreError.staleFormSource(id: taskID)
+            }
+            let current = try workspaceMarkdown(taskID: taskID, subtaskID: subtaskID)
+            guard current.fileName == draft.fileName, current.revision == draft.revision else {
+                throw VaultStoreError.vaultChangedExternally(id: taskID, fileName: draft.fileName)
+            }
+            if text.utf8.elementsEqual(draft.markdown.utf8) { return nil }
+            description = text
+        }
+        guard let currentBody = bodyByTaskID[taskID] else { throw TaskMarkdownError.unreadableBody }
+        var document = try TaskMarkdown(body: currentBody)
+        try document.setDescription(description, for: subtaskID)
+        return document.body
+    }
+
+    func createScopedTask(
+        _ proposed: TaskItem, scope: TaskPresentationScope, now: Date, markdown: TaskEditorMarkdown? = nil
+    ) throws -> TaskItem {
+        let snapshot = try loadHierarchy()
+        var task = proposed
+        var hierarchy = snapshot.hierarchy
+        var placement = TaskPlacementRecord(taskID: task.id)
+        switch scope {
+        case .all, .unassigned:
+            return try saveTaskForm(task, expected: nil, now: now, markdown: markdown)
+        case .space(let id):
+            guard hierarchy.spaces.contains(where: { $0.id == id }) else {
+                throw WorkspaceHierarchyEditError.missingSpace(id)
+            }
+            placement.spaceID = id
+        case .project(let id):
+            if let project = hierarchy.projects.first(where: { $0.id == id }) {
+                task.project = project.legacyProjectName.map(Project.init(name:))
+                placement.projectID = id
+            } else {
+                let catalog = TaskWorkspaceCatalog(tasks: tasks, hierarchy: hierarchy)
+                guard let alias = catalog.projects.first(where: { $0.id == id })?.legacyProjectName else {
+                    throw WorkspaceHierarchyEditError.missingProject(id)
+                }
+                task.project = Project(name: alias)
+                return try saveTaskForm(task, expected: nil, now: now, markdown: markdown)
+            }
+        }
+        guard fileNameByTaskID[task.id] == nil else { throw VaultStoreError.duplicateTaskIDOnCreate(task.id) }
+        guard !hierarchy.placements.contains(where: { $0.taskID == task.id }) else {
+            throw WorkspaceHierarchyEditError.placementAlreadyExists(task.id)
+        }
+        // An owned page at the current canonical path identifies an
+        // established folder. Legacy and newly renamed folders can still
+        // be organized explicitly without relocating existing notes.
+        let folder: VaultFolderLayout.ScopePath?
+        let layout = VaultFolderLayout(root: tasksDirectory)
+        if let id = placement.projectID ?? placement.spaceID,
+           let candidate = VaultFolderLayout.scopePaths(hierarchy).paths[id],
+           try layout.entry(candidate.page) == .file,
+           try WorkspaceScopePage(bytes: Data(contentsOf: layout.url(for: candidate.page))).id == id {
+            folder = candidate
+        } else {
+            folder = nil
+        }
+        hierarchy.placements.append(placement)
+        // A failed create leaves no task in the wrong scope. Remove the
+        // provisional placement when possible, preserving concurrent edits.
+        let staged = try saveHierarchy(hierarchy, replacing: snapshot)
+        do {
+            return try saveTaskForm(task, expected: nil, now: now, creatingIn: folder, markdown: markdown)
+        } catch let failure {
+            do {
+                _ = try saveHierarchy(snapshot.hierarchy, replacing: staged)
+            } catch {
+                throw WorkspaceHierarchyEditError.createRollbackFailed(failure: String(describing: failure))
+            }
+            throw failure
+        }
+    }
+
+    func previewWorkspaceFolders() throws -> VaultFolderPreview {
+        let hierarchy = try loadHierarchy()
+        let scan = readInventory(from: tasksDirectory)
+        return try VaultFolderLayout(root: tasksDirectory).preview(
+            snapshot: hierarchy, tasks: scan.inventory.tasks, paths: scan.fileNames, bytes: scan.bytes,
+            bodies: scan.bodies, warnings: scan.inventory.warnings)
+    }
+
+    func applyWorkspaceFolders(_ preview: VaultFolderPreview) throws {
+        guard preview.issues.isEmpty else { throw VaultFolderUpgradeError.needsReview }
+        let catalogFile = VaultHierarchyFile(tasksDirectory: tasksDirectory)
+        do {
+            try catalogFile.verify(preview.snapshot)
+        } catch VaultHierarchyError.staleHierarchy {
+            throw VaultFolderUpgradeError.stalePreview
+        }
+        let current = try previewWorkspaceFolders()
+        guard current.issues.isEmpty, current.hierarchy == preview.hierarchy,
+              current.taskPaths == preview.taskPaths, current.taskBytes == preview.taskBytes,
+              current.pageBytes == preview.pageBytes, current.files == preview.files else {
+            throw VaultFolderUpgradeError.stalePreview
+        }
+        guard current.hasChanges else { return }
+
+        let folders = VaultFolderLayout(root: tasksDirectory)
+        func verify(_ path: String, has expected: Data?) throws {
+            try catalogFile.verify(preview.snapshot)
+            let kind = try folders.entry(path)
+            if let expected {
+                guard kind == .file, try Data(contentsOf: folders.url(for: path)) == expected else {
+                    throw VaultFolderUpgradeError.stalePreview
+                }
+            } else if kind != .absent {
+                throw VaultFolderUpgradeError.stalePreview
+            }
+        }
+
+        var changed = false
+        defer { if changed { load() } }
+        do {
+            // Publish all body edits before renaming anything. If the upgrade
+            // stops, a fresh preview can finish the remaining link edits and
+            // moves. A file always exists at its old or new path.
+            for file in current.files {
+                guard let replacement = file.replacement else { continue }
+                let path = file.source ?? file.destination
+                try folders.createParent(of: path)
+                try performWriterOperation {
+                    try fileWriter.write(replacement, to: folders.url(for: path), createOnly: file.source == nil) {
+                        try verify(path, has: file.revision)
+                    }
+                }
+                changed = true
+            }
+            for file in current.files {
+                guard let source = file.source, source != file.destination else { continue }
+                try folders.createParent(of: file.destination)
+                try verify(source, has: file.replacement ?? file.revision)
+                try verify(file.destination, has: nil)
+                try performWriterOperation {
+                    try fileWriter.move(from: folders.url(for: source), to: folders.url(for: file.destination),
+                                        requireExclusiveRename: true)
+                }
+                changed = true
+            }
+            if current.hierarchy != preview.snapshot.hierarchy {
+                _ = try saveHierarchy(current.hierarchy, replacing: preview.snapshot)
+                changed = true
+            }
+        } catch {
+            if changed { throw VaultFolderUpgradeError.interrupted(error.localizedDescription) }
+            throw error
+        }
+    }
+
+    func workspaceScopePage(_ id: UUID) throws -> WorkspaceScopePageDraft {
+        try VaultFolderLayout(root: tasksDirectory).scopePage(id, hierarchy: loadHierarchy().hierarchy)
+    }
+
+    func saveWorkspaceScopePage(_ markdown: String, replacing draft: WorkspaceScopePageDraft) throws {
+        let folders = VaultFolderLayout(root: tasksDirectory)
+        let hierarchy = try loadHierarchy()
+        let current = try folders.scopePage(draft.scopeID, hierarchy: hierarchy.hierarchy)
+        guard current.path == draft.path, current.revision == draft.revision else {
+            throw VaultFolderError.stalePage(draft.path)
+        }
+        let data: Data
+        if let revision = current.revision {
+            let oldPage = try WorkspaceScopePage(bytes: revision)
+            if oldPage.id != nil, markdown.utf8.elementsEqual(current.markdown.utf8) { return }
+            data = try oldPage.replacingBody(markdown, scopeID: current.scopeID)
+        } else {
+            data = WorkspaceScopePage.newPage(id: current.scopeID, markdown: markdown)
+        }
+        try folders.createParent(of: current.path)
+        try performWriterOperation {
+            try fileWriter.write(data, to: folders.url(for: current.path), createOnly: current.revision == nil) {
+                try VaultHierarchyFile(tasksDirectory: tasksDirectory).verify(hierarchy)
+                let kind = try folders.entry(current.path)
+                if let original = current.revision {
+                    guard kind == .file, try Data(contentsOf: folders.url(for: current.path)) == original else {
+                        throw VaultFolderError.stalePage(current.path)
+                    }
+                } else if kind != .absent {
+                    throw VaultFolderError.stalePage(current.path)
+                }
+            }
+        }
+    }
+
+    /// Uses the normal reader without updating the live task write baseline.
+    /// A skipped Markdown file could hide another legacy project.
+    func previewLegacyProjectMigration() throws -> LegacyProjectMigrationPreview {
+        let hierarchySnapshot = try loadHierarchy()
+        let (tasks, taskFiles) = try readLegacyProjectSources()
+        return LegacyProjectMigrationPreview(tasks: tasks, taskFiles: taskFiles, hierarchySnapshot: hierarchySnapshot)
+    }
+
+    /// Preflight for a later migration. The files and the catalog have
+    /// independent revisions. External writers are outside actor isolation.
+    func validateLegacyProjectMigrationPreview(_ preview: LegacyProjectMigrationPreview) throws {
+        try VaultHierarchyFile(tasksDirectory: tasksDirectory).verify(preview.hierarchySnapshot)
+        guard try readLegacyProjectSources().files == preview.taskFiles else {
+            throw VaultHierarchyError.staleTaskInventory
+        }
+    }
+
+    private func readLegacyProjectSources() throws -> (tasks: [TaskItem], files: [String: Data]) {
+        let scan = readInventory(from: tasksDirectory)
+        let skippedFiles = scan.inventory.warnings.compactMap { warning -> String? in
+            if let error = warning.underlyingError as? VaultStoreError, case .subdirectoryIgnored = error {
+                return nil
+            }
+            return warning.fileName
+        }
+        guard skippedFiles.isEmpty else { throw VaultHierarchyError.incompleteTaskInventory(skippedFiles) }
+        var taskFiles: [String: Data] = [:]
+        for (id, fileName) in scan.fileNames {
+            taskFiles[fileName] = scan.bytes[id]
+        }
+        return (scan.inventory.tasks, taskFiles)
     }
 
     /// Looks up a task or nested subtask by stable ID (PRD §18: reference by
@@ -320,13 +767,30 @@ public actor VaultStore {
     /// written and no state changes.
     @discardableResult
     public func create(_ task: TaskItem, body: String = "") throws -> TaskItem {
+        try create(task, body: body, in: nil)
+    }
+
+    func create(_ task: TaskItem, body: String, in scope: VaultFolderLayout.ScopePath?) throws -> TaskItem {
         guard fileNameByTaskID[task.id] == nil else {
             throw VaultStoreError.duplicateTaskIDOnCreate(task.id)
         }
-        let fileName = try freeFileName(probing: Self.slug(from: task.title))
-        let data = Data(FrontmatterCodec.encode(task: task, body: body).utf8)
+        let task = try task.validatingCompletionMetadata(previous: nil)
+        let layout = VaultFolderLayout(root: tasksDirectory)
+        let fileName = try freeFileName(probing: Self.slug(from: task.title), in: scope?.taskFolder)
+        let data = try Data(FrontmatterCodec.encode(task: task, body: body).utf8)
         let target = tasksDirectory.appendingPathComponent(fileName, isDirectory: false)
-        try performWriterOperation { try fileWriter.write(data, to: target) }
+        if let scope {
+            try layout.createParent(of: fileName)
+            try performWriterOperation {
+                try fileWriter.write(data, to: target, createOnly: true) {
+                    guard try layout.entry(scope.page) == .file,
+                          try WorkspaceScopePage(bytes: Data(contentsOf: layout.url(for: scope.page))).id == scope.id
+                    else { throw VaultFolderError.stalePage(scope.page) }
+                }
+            }
+        } else {
+            try performWriterOperation { try fileWriter.write(data, to: target) }
+        }
 
         fileNameByTaskID[task.id] = fileName
         recordedBytesByTaskID[task.id] = data
@@ -356,18 +820,28 @@ public actor VaultStore {
     /// typed failure nothing is written and no state changes.
     @discardableResult
     public func update(_ task: TaskItem) throws -> TaskItem {
+        try update(task, replacingBody: nil)
+    }
+
+    func update(_ task: TaskItem, replacingBody replacement: String?) throws -> TaskItem {
         let fileName = try resolveFileName(for: task.id)
         try requireTasksDirectory()
         try verifyUnchanged(taskID: task.id, fileName: fileName)
         guard let index = tasks.firstIndex(where: { $0.id == task.id }) else {
             throw VaultStoreError.unknownTaskID(task.id)
         }
-        let data = Data(
-            FrontmatterCodec.encode(task: task, body: bodyByTaskID[task.id] ?? "").utf8)
+        let task = try task.validatingCompletionMetadata(previous: tasks[index])
+        let body = replacement ?? bodyByTaskID[task.id] ?? ""
+        let data = try Data(FrontmatterCodec.encode(task: task, body: body).utf8)
         let target = tasksDirectory.appendingPathComponent(fileName, isDirectory: false)
-        try performWriterOperation { try fileWriter.write(data, to: target) }
+        try performWriterOperation {
+            try fileWriter.write(data, to: target, createOnly: false) {
+                try verifyUnchanged(taskID: task.id, fileName: fileName)
+            }
+        }
 
         recordedBytesByTaskID[task.id] = data
+        bodyByTaskID[task.id] = body
         tasks[index] = task
         return task
     }
@@ -409,9 +883,11 @@ public actor VaultStore {
         try requireTasksDirectory()
         try verifyUnchanged(taskID: task.id, fileName: currentFileName)
 
-        var renamed = task
+        let previous = tasks.first { $0.id == task.id }
+        var renamed = try task.validatingCompletionMetadata(previous: previous)
         renamed.title = newTitle
-        let destinationFileName = Self.slug(from: newTitle)
+        let directory = currentFileName.split(separator: "/").dropLast()
+        let destinationFileName = (directory.map(String.init) + [Self.slug(from: newTitle)]).joined(separator: "/")
         let currentURL = tasksDirectory.appendingPathComponent(
             currentFileName, isDirectory: false)
         let destinationURL = tasksDirectory.appendingPathComponent(
@@ -427,9 +903,13 @@ public actor VaultStore {
             }
         }
 
-        let data = Data(
+        let data = try Data(
             FrontmatterCodec.encode(task: renamed, body: bodyByTaskID[task.id] ?? "").utf8)
-        try performWriterOperation { try fileWriter.write(data, to: destinationURL) }
+        try performWriterOperation {
+            try fileWriter.write(data, to: destinationURL, createOnly: false) {
+                try verifyUnchanged(taskID: task.id, fileName: destinationFileName)
+            }
+        }
 
         fileNameByTaskID[task.id] = destinationFileName
         recordedBytesByTaskID[task.id] = data
@@ -641,7 +1121,7 @@ public actor VaultStore {
     /// depth in the parent task's tree — and persists the whole parent file
     /// (issue #8, PRD §5.4, §7).
     ///
-    /// **Editable surface (pinned):** title, status, priority, effort,
+    /// **Editable surface (#59 amends #8):** title, status, completedAt, priority, effort,
     /// deadline, notes. Two parts of the target are *not* caller-editable
     /// data, and the store enforces both on the copy before it is written:
     /// - **The target's `id` is re-asserted after the closure** — the ID
@@ -766,54 +1246,41 @@ public actor VaultStore {
         return state
     }
 
-    private func readInventory(from tasksDirectory: URL) -> Inventory {
-        // The write-side records mirror exactly the files that load in *this*
-        // pass; they are rebuilt from scratch on every load.
-        fileNameByTaskID = [:]
-        recordedBytesByTaskID = [:]
-        bodyByTaskID = [:]
+    private struct InventoryScan {
+        let inventory: Inventory
+        var fileNames: [UUID: String] = [:]
+        var bytes: [UUID: Data] = [:]
+        var bodies: [UUID: String] = [:]
+    }
 
-        let entries: [URL]
+    private func readInventory(from tasksDirectory: URL) -> InventoryScan {
+        let folders = VaultFolderLayout(root: tasksDirectory)
+        let entries: VaultFolderLayout.Inventory
         do {
-            entries = try FileManager.default
-                .contentsOfDirectory(
-                    at: tasksDirectory, includingPropertiesForKeys: [.isDirectoryKey])
-                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            entries = try folders.inventory()
         } catch {
-            // `Tasks/` exists but cannot be listed (e.g. no read permission):
-            // degrade to an empty inventory plus a warning instead of crashing.
-            return Inventory(
-                tasks: [],
-                warnings: [
-                    LoadWarning(
-                        fileName: tasksDirectory.lastPathComponent,
-                        underlyingError: error)
-                ])
+            return InventoryScan(inventory: Inventory(tasks: [], warnings: [
+                LoadWarning(fileName: tasksDirectory.lastPathComponent, underlyingError: error)
+            ]))
         }
 
         var tasks: [TaskItem] = []
-        var warnings: [LoadWarning] = []
+        var warnings = entries.warnings + entries.ignoredDirectories.map {
+            LoadWarning(fileName: $0, underlyingError: VaultStoreError.subdirectoryIgnored($0))
+        }
+        var fileNames: [UUID: String] = [:]
+        var recordedBytes: [UUID: Data] = [:]
+        var bodies: [UUID: String] = [:]
 
-        for entry in entries {
-            let fileName = entry.lastPathComponent
-            var isDirectory: ObjCBool = false
-            FileManager.default.fileExists(
-                atPath: entry.path(percentEncoded: false), isDirectory: &isDirectory)
-            if isDirectory.boolValue {
-                warnings.append(
-                    LoadWarning(
-                        fileName: fileName,
-                        underlyingError: VaultStoreError.subdirectoryIgnored(fileName)))
-                continue
-            }
-            guard entry.pathExtension.lowercased() == "md" else { continue }
-
+        for fileName in entries.tasks {
+            let entry = folders.url(for: fileName)
             let bytes: Data
             let task: TaskItem
             let body: String
             do {
                 // The exact bytes are the staleness-guard record; the parse
                 // path is the same split + decode as the codec's `parseTask`.
+                guard try folders.entry(fileName) == .file else { throw VaultFolderError.unsafePath(fileName) }
                 bytes = try Data(contentsOf: entry)
                 guard let text = String(data: bytes, encoding: .utf8) else {
                     throw VaultStoreError.nonUTF8Encoded(fileName)
@@ -827,7 +1294,7 @@ public actor VaultStore {
                 continue
             }
 
-            if let firstFile = fileNameByTaskID[task.id] {
+            if let firstFile = fileNames[task.id] {
                 warnings.append(
                     LoadWarning(
                         fileName: fileName,
@@ -835,13 +1302,14 @@ public actor VaultStore {
                             id: task.id, firstFile: firstFile)))
                 continue
             }
-            fileNameByTaskID[task.id] = fileName
-            recordedBytesByTaskID[task.id] = bytes
-            bodyByTaskID[task.id] = body
+            fileNames[task.id] = fileName
+            recordedBytes[task.id] = bytes
+            bodies[task.id] = body
             tasks.append(task)
         }
 
-        return Inventory(tasks: tasks, warnings: warnings)
+        return InventoryScan(inventory: Inventory(tasks: tasks, warnings: warnings),
+                             fileNames: fileNames, bytes: recordedBytes, bodies: bodies)
     }
 
     // MARK: - Writing internals
@@ -909,6 +1377,40 @@ public actor VaultStore {
     /// when the vault or its `Tasks/` directory is missing or not a directory.
     /// Checked *before* the staleness guard so an unavailable vault surfaces
     /// as the underlying writer error rather than a spurious conflict.
+    /// #61 read-only preflight and guarded completion deliberately execute all
+    /// checks in this actor turn, including the already-Done/no-write path.
+    @discardableResult
+    public func validateManualSessionTarget(_ id: UUID, expected: TaskItem, expectedRootIdentity: String? = nil) throws -> String {
+        try requireTasksDirectory()
+        guard let current = tasks.first(where: { $0.id == expected.id }),
+              current.id == id || current.chain(to: id) != nil else {
+            throw VaultStoreError.unknownTaskID(id)
+        }
+        guard current == expected else { throw VaultStoreError.staleFormSource(id: id) }
+        guard let fileName = fileNameByTaskID[current.id] else { throw VaultStoreError.unknownTaskID(id) }
+        let identity: String
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: vaultURL.path)
+            guard let device = attributes[.systemNumber] as? NSNumber,
+                  let inode = attributes[.systemFileNumber] as? NSNumber else {
+                throw VaultStoreError.writeFailed(.posixError(code: .EINVAL, operation: "manual-vault-identity", path: vaultURL.path))
+            }
+            identity = "\(device.uint64Value):\(inode.uint64Value)"
+        } catch let error as VaultStoreError { throw error }
+        catch { throw VaultStoreError.writeFailed(.directoryMissing(path: vaultURL.path)) }
+        if let expectedRootIdentity, identity != expectedRootIdentity {
+            throw VaultStoreError.vaultChangedExternally(id: current.id, fileName: fileName)
+        }
+        try verifyUnchanged(taskID: current.id, fileName: fileName)
+        return identity
+    }
+
+    @discardableResult
+    public func complete(_ id: UUID, at date: Date, now: Date, expected: TaskItem, expectedRootIdentity: String? = nil) throws -> StatusTransition.Outcome {
+        try validateManualSessionTarget(id, expected: expected, expectedRootIdentity: expectedRootIdentity)
+        return try complete(id, at: date, now: now)
+    }
+
     private func requireTasksDirectory() throws {
         var isDirectory: ObjCBool = false
         let path = tasksDirectory.path(percentEncoded: false)
@@ -927,7 +1429,8 @@ public actor VaultStore {
     /// caller's recovery path is `load()` then retry.
     private func verifyUnchanged(taskID: UUID, fileName: String) throws {
         let url = tasksDirectory.appendingPathComponent(fileName, isDirectory: false)
-        guard let current = try? Data(contentsOf: url),
+        guard (try? VaultFolderLayout(root: tasksDirectory).entry(fileName)) == .file,
+            let current = try? Data(contentsOf: url),
             current == recordedBytesByTaskID[taskID]
         else {
             throw VaultStoreError.vaultChangedExternally(id: taskID, fileName: fileName)
@@ -959,21 +1462,24 @@ public actor VaultStore {
     /// entry of any kind (file, directory, symlink) blocks a candidate name.
     /// The probe is bounded (`maxSlugCollisionProbes` suffixed candidates) and
     /// surfaces `.noFreeFileName` instead of probing forever.
-    private func freeFileName(probing slug: String) throws -> String {
+    private func freeFileName(probing slug: String, in folder: String?) throws -> String {
         let stem = slug.hasSuffix(".md") ? String(slug.dropLast(3)) : slug
+        let layout = VaultFolderLayout(root: tasksDirectory)
+        func path(_ name: String) -> String { folder.map { $0 + "/" + name } ?? name }
+        func occupied(_ name: String) throws -> Bool {
+            if folder != nil { return try layout.entry(path(name)) != .absent }
+            return FileManager.default.fileExists(atPath: layout.url(for: name).path)
+        }
         var candidate = slug
         var suffix = 2
-        while FileManager.default.fileExists(
-            atPath: tasksDirectory.appendingPathComponent(candidate, isDirectory: false)
-                .path(percentEncoded: false))
-        {
+        while try occupied(candidate) {
             guard suffix - 2 < Self.maxSlugCollisionProbes else {
                 throw VaultStoreError.noFreeFileName(stem: stem)
             }
             candidate = "\(stem)-\(suffix).md"
             suffix += 1
         }
-        return candidate
+        return path(candidate)
     }
 
     /// Inserts `task` into `tasks` at the position that keeps the
@@ -1057,6 +1563,7 @@ extension Array where Element == SubtaskItem {
                 id: assertedID,
                 title: target.title,
                 status: target.status,
+                completedAt: target.completedAt,
                 priority: target.priority,
                 effort: target.effort,
                 deadline: target.deadline,

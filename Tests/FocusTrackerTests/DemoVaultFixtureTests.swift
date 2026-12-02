@@ -112,7 +112,7 @@ final class DemoVaultFixtureTests: XCTestCase {
             let task = try FrontmatterCodec.parseTask(text)
             let body = try FrontmatterCodec.split(text).body
             XCTAssertEqual(
-                FrontmatterCodec.encode(task: task, body: body), text,
+                try FrontmatterCodec.encode(task: task, body: body), text,
                 "\(url.lastPathComponent) must round-trip parseTask -> encode")
             XCTAssertEqual(
                 url.deletingPathExtension().lastPathComponent, task.title,

@@ -17,11 +17,15 @@ import UniformTypeIdentifiers
 struct SubtaskActions {
     let add: (_ taskID: UUID, _ parentSubtaskID: UUID?) -> Void
     let edit: (_ taskID: UUID, _ subtask: SubtaskItem) -> Void
-    let delete: (_ taskID: UUID, _ subtask: SubtaskItem) async -> Void
+    let requestDelete: (_ taskID: UUID, _ subtask: SubtaskItem) -> Void
     let reorder: (
         _ taskID: UUID, _ parentSubtaskID: UUID?, _ siblingIDsInNewOrder: [UUID]
     ) async -> Void
     let startSession: (_ taskID: UUID, _ subtaskID: UUID?) -> Void
+    var completion: (_ subtask: SubtaskItem) -> Void = { _ in }
+    var logPastSession: (_ id: UUID) -> Void = { _ in }
+    var manualRefusalMessage: String?
+    let select: (OutlineRowID) -> Void
 }
 
 /// One node of a task's subtask tree (issue #17): title, subtle status dot
@@ -62,7 +66,6 @@ struct SubtaskRowView: View {
     let viewModel: TasksViewModel
     let actions: SubtaskActions
 
-    @State private var confirmingDelete = false
     @State private var isHovering = false
 
     private var hasChildren: Bool { !subtask.children.isEmpty }
@@ -71,6 +74,8 @@ struct SubtaskRowView: View {
     private var showsDeleteAffordance: Bool {
         isHovering && !viewModel.reorderDragActive
     }
+
+    private var rowID: OutlineRowID { .subtask(taskID: taskID, id: subtask.id) }
 
     private var collapseKey: String {
         TasksGrouping.subtaskCollapseKey(taskID: taskID, subtaskID: subtask.id)
@@ -102,7 +107,7 @@ struct SubtaskRowView: View {
         HStack(spacing: DesignTokens.spacingS) {
             if hasChildren {
                 Button {
-                    viewModel.toggleExpanded(forKey: collapseKey)
+                    viewModel.toggleOutlineBranch(rowID, key: collapseKey)
                 } label: {
                     Image(systemName: "chevron.right")
                         .font(.system(
@@ -123,10 +128,13 @@ struct SubtaskRowView: View {
                     width: DesignTokens.tasksStatusDotSize,
                     height: DesignTokens.tasksStatusDotSize)
                 .accessibilityLabel(Text(subtask.status.rawValue))
-            Text(subtask.title)
-                .font(DesignTokens.selectorSubtaskTitleFont)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: DesignTokens.spacingXS) {
+                Text(subtask.title)
+                    .font(DesignTokens.selectorSubtaskTitleFont)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if subtask.status == .done { CompletionRowMetadata(date: subtask.completedAt) }
+            }
             if hasChildren {
                 Label(
                     "\(subtask.children.count)",
@@ -153,8 +161,7 @@ struct SubtaskRowView: View {
                             : Color.secondary)
             }
             // The #51 trailing-edge delete affordance (see TaskRowView):
-            // layout-stable opacity reveal, wired to the EXISTING
-            // `confirmingDelete` dialog below.
+            // layout-stable opacity reveal, sharing the context-menu confirmation.
             deleteAffordance
                 .opacity(showsDeleteAffordance ? 1 : 0)
                 .allowsHitTesting(showsDeleteAffordance)
@@ -163,6 +170,8 @@ struct SubtaskRowView: View {
         .padding(.vertical, DesignTokens.tasksRowVerticalPadding)
         .padding(.horizontal, DesignTokens.spacingS)
         .contentShape(Rectangle())
+        .onTapGesture { actions.select(rowID) }
+        .outlineSelection(rowID, selection: viewModel.selectedRow, focused: viewModel.listHasFocus)
         .onHover { hovering in
             isHovering = hovering
             // Self-healing clear (see `reorderDragActive`): a hover event
@@ -197,22 +206,7 @@ struct SubtaskRowView: View {
                     viewModel.reorderDragActive = false
                 }))
         .contextMenu { contextMenu }
-        .confirmationDialog(
-            deleteConfirmationTitle,
-            isPresented: $confirmingDelete,
-            titleVisibility: .visible
-        ) {
-            Button("Delete", role: .destructive) {
-                Task { await actions.delete(taskID, subtask) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            // Issue #51: the one pinned secondary line — shared with the
-            // task dialog. (Replaces the #17 "whole subtree … cannot be
-            // undone" message: the title already carries the cascade count,
-            // and the recoverability line supersedes "cannot be undone.")
-            Text("Deleted tasks stay recoverable in your GitHub backup.")
-        }
+
     }
 
     /// The #51 hover delete affordance — the `TaskRowView` language, wired
@@ -221,7 +215,7 @@ struct SubtaskRowView: View {
     /// ("Delete subtask <title>").
     private var deleteAffordance: some View {
         Button {
-            confirmingDelete = true
+            actions.requestDelete(taskID, subtask)
         } label: {
             Image(systemName: "trash")
                 .font(.system(
@@ -237,6 +231,14 @@ struct SubtaskRowView: View {
 
     @ViewBuilder
     private var contextMenu: some View {
+        Button(subtask.status == .done ? "Edit Completion Date…" : "Complete Task…") {
+            actions.completion(subtask)
+        }
+        .accessibilityIdentifier("completion.menu.\(subtask.id.uuidString)")
+        Button("Log Past Session…") { actions.logPastSession(subtask.id) }
+            .disabled(actions.manualRefusalMessage != nil)
+            .help(actions.manualRefusalMessage ?? "Record historical work without starting the timer")
+            .accessibilityIdentifier("manual.menu.\(subtask.id.uuidString)")
         // The #19 start entry point (nice-to-have preselection): only on
         // planning-eligible rows — the start flow refuses the other statuses
         // with a pinned reason, so the menu simply doesn't offer it.
@@ -253,7 +255,7 @@ struct SubtaskRowView: View {
             actions.edit(taskID, subtask)
         }
         Button("Delete Subtask…", role: .destructive) {
-            confirmingDelete = true
+            actions.requestDelete(taskID, subtask)
         }
         Divider()
         // Keyboard alternative for the sibling-list reorder (#18): a neighbor
@@ -269,16 +271,6 @@ struct SubtaskRowView: View {
             else { return }
             Task { await actions.reorder(taskID, parentSubtaskID, newOrder) }
         }
-    }
-
-    /// The delete confirmation: when the target has N > 0 descendants, the
-    /// title says so ("… and its N subtasks") — the count comes from the
-    /// tested `TasksGrouping.descendantCount(of:)` helper.
-    private var deleteConfirmationTitle: String {
-        let count = TasksGrouping.descendantCount(of: subtask)
-        return count > 0
-            ? "Delete “\(subtask.title)” and its \(count) subtasks?"
-            : "Delete “\(subtask.title)”?"
     }
 
     /// A small capsule chip (priority, effort) — the `TaskRowView` language.

@@ -35,38 +35,45 @@ struct PostSessionChoiceView: View {
     let completionFailure: VaultStoreError?
 
     @State private var breakMinutes = 5
+    @State private var customBreak = false
     @State private var breakStartFailure: String?
 
     var body: some View {
-        VStack(spacing: DesignTokens.spacingL) {
-            Text("Session logged")
-                .font(DesignTokens.titleFont)
-            Text("What's next?")
-                .font(DesignTokens.statusGroupFont)
-                .foregroundStyle(.secondary)
-            if let failure = completionFailure {
-                partialWarning(failure)
-            }
-            VStack(spacing: DesignTokens.spacingM) {
-                Button("Start Next Session") {
-                    model.chooseStartNextSession()
+        GeometryReader { geometry in
+            ScrollView {
+                VStack(spacing: 0) {
+                    Text("Session saved")
+                        .font(WorkspaceTypography.font(26, emphasized: true))
+                        .accessibilityLabel("Session logged")
+                        .accessibilityAddTraits(.isHeader)
+                    if let failure = completionFailure {
+                        partialWarning(failure)
+                            .padding(.top, DesignTokens.spacingM)
+                    }
+                    breakSection
+                        .padding(.top, 22)
+                    Divider()
+                        .padding(.vertical, 18)
+                    HStack(spacing: 10) {
+                        Button("Start Next Session") { model.chooseStartNextSession() }
+                        Button("Back to Tasks") { model.chooseBackToTasks() }
+                    }
+                    .buttonStyle(.bordered)
+                    if let failureText = breakStartFailure {
+                        Text(failureText)
+                            .font(DesignTokens.annotationFont)
+                            .foregroundStyle(DesignTokens.warning)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, DesignTokens.spacingM)
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                breakSection
-                Button("Back to Tasks") {
-                    model.chooseBackToTasks()
-                }
-                .buttonStyle(.bordered)
-            }
-            if let failureText = breakStartFailure {
-                Text(failureText)
-                    .font(DesignTokens.annotationFont)
-                    .foregroundStyle(DesignTokens.warning)
-                    .fixedSize(horizontal: false, vertical: true)
+                .font(WorkspaceTypography.font(14))
+                .controlSize(.regular)
+                .frame(maxWidth: 365)
+                .padding(DesignTokens.spacingL)
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
         }
-        .padding(DesignTokens.spacingL)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(DesignTokens.background)
     }
 
@@ -94,20 +101,51 @@ struct PostSessionChoiceView: View {
     }
 
     private var breakSection: some View {
-        VStack(spacing: DesignTokens.spacingS) {
-            Stepper("Break: \(breakMinutes) min", value: $breakMinutes, in: 1...60)
-                .frame(width: 240)
+        VStack(spacing: 10) {
+            Text("Break duration")
+                .font(WorkspaceTypography.font(14, emphasized: true))
+            HStack(spacing: 8) {
+                ForEach([5, 10, 15], id: \.self) { minutes in
+                    SessionChoiceChip(title: "\(minutes) min", selected: !customBreak && breakMinutes == minutes) {
+                        customBreak = false
+                        breakMinutes = minutes
+                    }
+                }
+                SessionChoiceChip(title: "Custom", selected: customBreak) { customBreak = true }
+            }
+            if customBreak {
+                Stepper("\(breakMinutes) min", value: $breakMinutes, in: 1...60)
+                    .frame(width: 128)
+                    .accessibilityLabel("Custom break duration")
+                    .accessibilityValue("\(breakMinutes) minutes")
+            }
             Button("Take Break") {
                 do {
                     try model.takeBreak(duration: TimeInterval(breakMinutes) * 60)
                 } catch {
-                    // Unreachable from the choice phase (no break can be
-                    // running here); surfaced, never swallowed — the only
-                    // thrown case is `.breakAlreadyActive`.
                     breakStartFailure = String(describing: error)
                 }
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.borderedProminent)
+            .tint(DesignTokens.workspaceStatus(.inProgress).tint.opacity(0.65))
         }
+    }
+}
+
+struct SessionChoiceChip: View {
+    let title: String
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(selected ? DesignTokens.focusRing.opacity(0.25) : .white.opacity(0.09),
+                            in: RoundedRectangle(cornerRadius: 5))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

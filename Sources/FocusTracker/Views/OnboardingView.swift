@@ -224,6 +224,8 @@ struct OnboardingView: View {
                         "Cannot create the vault: a file already exists at "
                         + "“\(url.path(percentEncoded: false))” or in place "
                         + "of its Tasks/ or Logs/ folder. Nothing was changed."
+                case .refusedWhileManualSessionUnresolved:
+                    inlineError = "Finish or close Log Past Session before changing the vault."
                 case .refusedWhileSessionActive:
                     inlineError = Self.refusalMessage
                 }

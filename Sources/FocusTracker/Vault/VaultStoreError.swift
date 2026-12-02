@@ -12,13 +12,14 @@ import Foundation
 /// `AtomicFileWriterError` conventions) so tests can assert exact cases, and
 /// `Sendable` so errors can cross concurrency domains.
 public enum VaultStoreError: Error, Equatable, Sendable, CustomStringConvertible {
+    case invalidCompletionDate(reason: CompletionInstant.ValidationError)
+    case completionOnNonDone(id: UUID, field: String, value: Date, status: TaskStatus)
+    case staleFormSource(id: UUID)
     /// Two task files declare the same top-level task ID. `firstFile` names the
     /// filename-sorted winner; the skipped file is named by the warning's
     /// `LoadWarning.fileName`.
     case duplicateTaskID(id: UUID, firstFile: String)
-    /// A subdirectory inside `Tasks/` was found and ignored. The vault schema
-    /// is flat (one Markdown file per top-level task, nested subtasks live
-    /// inside the parent file), so nothing inside the directory was read.
+    /// A directory outside the recognized Space/Project task buckets was ignored.
     case subdirectoryIgnored(String)
     /// A `.md` file was read but is not valid UTF-8, so it cannot be parsed as
     /// a task file. Reported inside a `LoadWarning` (PRD §18: skipped and
@@ -105,6 +106,12 @@ public enum VaultStoreError: Error, Equatable, Sendable, CustomStringConvertible
 
     public var description: String {
         switch self {
+        case .invalidCompletionDate(let reason):
+            return "Completed at: \(reason)"
+        case .completionOnNonDone(let id, let field, let value, let status):
+            return "\(field) \(value) on \(id) requires Done, not \(status.rawValue)"
+        case .staleFormSource(let id):
+            return "Task \(id) changed since this form opened. Reload and reopen; nothing was written."
         case .duplicateTaskID(let id, let firstFile):
             return "duplicate task ID \(id.uuidString); filename-sorted winner: \(firstFile)"
         case .subdirectoryIgnored(let name):

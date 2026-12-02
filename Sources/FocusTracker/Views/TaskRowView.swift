@@ -67,7 +67,7 @@ struct TaskRowView: View {
         HStack(spacing: DesignTokens.spacingS) {
             if hasSubtasks {
                 Button {
-                    viewModel.toggleExpanded(forKey: TasksGrouping.taskCollapseKey(task.id))
+                    viewModel.toggleOutlineBranch(.task(task.id), key: TasksGrouping.taskCollapseKey(task.id))
                 } label: {
                     Image(systemName: "chevron.right")
                         .font(.system(
@@ -89,9 +89,12 @@ struct TaskRowView: View {
                     width: DesignTokens.tasksStatusDotSize,
                     height: DesignTokens.tasksStatusDotSize)
                 .accessibilityLabel(Text(task.status.rawValue))
-            Text(task.title)
-                .font(DesignTokens.selectorParentTaskTitleFont)
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: DesignTokens.spacingXS) {
+                Text(task.title)
+                    .font(DesignTokens.selectorParentTaskTitleFont)
+                    .lineLimit(1)
+                if task.status == .done { CompletionRowMetadata(date: task.completedAt) }
+            }
             if hasSubtasks {
                 Label(
                     "\(task.subtasks.count)",
@@ -132,13 +135,8 @@ struct TaskRowView: View {
         }
         .padding(.vertical, DesignTokens.tasksRowVerticalPadding)
         .padding(.horizontal, DesignTokens.spacingS)
-        .background(
-            viewModel.isSelected(task.id)
-                ? DesignTokens.selectionBackground
-                : Color.clear)
-        .cornerRadius(DesignTokens.cornerRadius)
         .contentShape(Rectangle())
-        .onTapGesture { viewModel.toggleSelection(of: task.id) }
+        .onTapGesture { subtaskActions.select(.task(task.id)) }
         .onHover { hovering in
             isHovering = hovering
             // Self-healing clear (see `reorderDragActive`): a hover event
@@ -146,8 +144,7 @@ struct TaskRowView: View {
             if viewModel.reorderDragActive { viewModel.reorderDragActive = false }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(
-            viewModel.isSelected(task.id) ? AccessibilityTraits.isSelected : [])
+        .outlineSelection(.task(task.id), selection: viewModel.selectedRow, focused: viewModel.listHasFocus)
     }
 
     /// The #51 hover delete affordance: a small plain-style trash button on

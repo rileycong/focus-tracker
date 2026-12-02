@@ -64,6 +64,16 @@ public struct AppSettings {
         self.defaults = defaults
     }
 
+    @MainActor
+    func makeKeyboardBindings() -> AppKeyboardBindings {
+        AppKeyboardBindings(defaults: defaults)
+    }
+
+    var defaultTaskLayout: TaskPresentationLayout {
+        get { defaults.string(forKey: "workspace.defaultLayout").flatMap(TaskPresentationLayout.init(rawValue:)) ?? .list }
+        nonmutating set { defaults.set(newValue.rawValue, forKey: "workspace.defaultLayout") }
+    }
+
     /// The configured vault path, or `nil` when never configured (first
     /// launch). Setting a non-nil value persists it immediately (a new
     /// instance over the same suite reads the same value); setting `nil`

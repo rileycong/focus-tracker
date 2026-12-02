@@ -39,11 +39,11 @@ extension FrontmatterCodec {
 
     private static let taskKeys: Set<String> = [
         "id", "title", "status", "categories", "project",
-        "priority", "effort", "deadline", "notes", "order", "subtasks",
+        "priority", "effort", "deadline", "notes", "order", "subtasks", "completed_at",
     ]
 
     private static let subtaskKeys: Set<String> = [
-        "id", "title", "status", "priority", "effort", "deadline", "notes", "subtasks",
+        "id", "title", "status", "priority", "effort", "deadline", "notes", "subtasks", "completed_at",
     ]
 
     // MARK: - Task & subtask mappings
@@ -54,6 +54,7 @@ extension FrontmatterCodec {
         let title = try requiredString("title", in: mapping)
         let status = try requiredStatus(in: mapping)
         let categories = try categories(in: mapping)
+        let completedAt = try optionalCompletion(in: mapping, status: status)
         let project = try optionalString("project", in: mapping).map(Project.init(name:))
         let priority = try optionalEnum(Priority.self, field: "priority", in: mapping)
         let effort = try optionalEnum(Effort.self, field: "effort", in: mapping)
@@ -63,7 +64,7 @@ extension FrontmatterCodec {
         let subtasks = try subtasks(in: mapping)
         return try TaskItem(
             id: id, title: title, categories: categories, status: status,
-            project: project, priority: priority, effort: effort,
+            completedAt: completedAt, project: project, priority: priority, effort: effort,
             deadline: deadline, notes: notes, order: order, subtasks: subtasks)
     }
 
@@ -85,13 +86,14 @@ extension FrontmatterCodec {
         let id = try requiredID(in: mapping)
         let title = try requiredString("title", in: mapping)
         let status = try requiredStatus(in: mapping)
+        let completedAt = try optionalCompletion(in: mapping, status: status)
         let priority = try optionalEnum(Priority.self, field: "priority", in: mapping)
         let effort = try optionalEnum(Effort.self, field: "effort", in: mapping)
         let deadline = try optionalDeadline(in: mapping)
         let notes = try optionalString("notes", in: mapping)
         let children = try subtasks(in: mapping)
         return SubtaskItem(
-            id: id, title: title, status: status, priority: priority,
+            id: id, title: title, status: status, completedAt: completedAt, priority: priority,
             effort: effort, deadline: deadline, notes: notes, children: children)
     }
 
@@ -246,6 +248,21 @@ extension FrontmatterCodec {
         }
         guard let date = DeadlineDay.date(from: raw) else {
             throw FrontmatterError.invalidDate(field: "deadline", value: raw)
+        }
+        return date
+    }
+
+    private static func optionalCompletion(in mapping: Node.Mapping, status: TaskStatus) throws -> Date? {
+        guard let node = value("completed_at", in: mapping) else { return nil }
+        guard let raw = stringScalar(node, allowingTimestampTag: true) else {
+            throw FrontmatterError.wrongType(field: "completed_at", value: summary(of: node),
+                                              expected: "offset-bearing full-second ISO 8601 string")
+        }
+        guard let date = CompletionInstant.date(from: raw) else {
+            throw FrontmatterError.invalidDate(field: "completed_at", value: raw)
+        }
+        guard status == .done else {
+            throw FrontmatterError.inconsistentStatus(field: "completed_at", value: raw, status: status)
         }
         return date
     }

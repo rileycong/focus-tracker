@@ -9,8 +9,48 @@ public protocol ExpiryAlarmPlaying: AnyObject {
     func stop()
 }
 
-public enum ExpiryAlarmPlayerError: Error {
+public enum ExpiryAlarmPlayerError: Error, Equatable {
     case playbackFailed
+}
+
+public enum ExpiryAlarmDismissalPolicy: Equatable, Sendable {
+    case onFocusBack
+    case explicitAcknowledgment
+}
+
+enum ExpiryAlarmDiagnosticEvent: Equatable {
+    case started(ExpiryAlarmDismissalPolicy)
+    case mediaPlayed
+    case playbackFailed(String)
+    case fallback
+    case activation(ExpiryAlarmDismissalPolicy?)
+    case stopped
+}
+
+/// Separate from async model actions: one cancellable repeating cadence.
+@MainActor
+public protocol ExpiryAlarmCadenceScheduling: AnyObject {
+    func schedule(every interval: TimeInterval, _ pulse: @escaping @MainActor () -> Void)
+    func cancel()
+}
+
+@MainActor
+public final class TimerExpiryAlarmCadenceScheduler: ExpiryAlarmCadenceScheduling {
+    private var timer: Timer?
+    public init() {}
+    public func schedule(every interval: TimeInterval, _ pulse: @escaping @MainActor () -> Void) {
+        cancel()
+        let timer = Timer(timeInterval: interval, repeats: true) { _ in
+            MainActor.assumeIsolated { pulse() }
+        }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+    public func cancel() {
+        timer?.invalidate()
+        timer = nil
+    }
+    isolated deinit { timer?.invalidate() }
 }
 
 /// One bounded `AVAudioPlayer` backed by a deterministic in-memory WAV. Media
@@ -88,71 +128,84 @@ public final class ExpiryAlarmController: NSObject {
     private let player: any ExpiryAlarmPlaying
     private let fallbackBeep: () -> Void
     private let isAppActiveProvider: () -> Bool
-    nonisolated(unsafe) private var beepTimer: Timer?
+    private let cadence: any ExpiryAlarmCadenceScheduling
+    private var generation = UUID()
+    public private(set) var activePolicy: ExpiryAlarmDismissalPolicy?
 
     public private(set) var isAlarming = false
     public var onStateChange: ((Bool) -> Void)?
     public var onFocusBack: (() -> Void)?
+    var onDiagnosticEvent: ((ExpiryAlarmDiagnosticEvent) -> Void)?
 
     public init(
         player: (any ExpiryAlarmPlaying)? = nil,
         fallbackBeep: @escaping () -> Void = { NSSound.beep() },
-        isAppActive: @escaping () -> Bool = { NSApplication.shared.isActive }
+        isAppActive: @escaping () -> Bool = { NSApplication.shared.isActive },
+        cadence: (any ExpiryAlarmCadenceScheduling)? = nil
     ) {
         self.player = player ?? AVAudioExpiryAlarmPlayer()
         self.fallbackBeep = fallbackBeep
         self.isAppActiveProvider = isAppActive
+        self.cadence = cadence ?? TimerExpiryAlarmCadenceScheduler()
         super.init()
     }
 
     public var isAppActive: Bool { isAppActiveProvider() }
 
-    public func start() {
+    public func start(policy: ExpiryAlarmDismissalPolicy = .onFocusBack) {
         guard !isAlarming else { return }
+        activePolicy = policy
+        let generation = UUID()
+        self.generation = generation
         isAlarming = true
+        onDiagnosticEvent?(.started(policy))
         onStateChange?(true)
         playAlarmPulse()
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleDidBecomeActive),
             name: NSApplication.didBecomeActiveNotification, object: nil)
-        let timer = Timer(timeInterval: Self.beepInterval, repeats: true) {
-            [weak self] _ in
-            MainActor.assumeIsolated { self?.playAlarmPulse() }
+        cadence.schedule(every: Self.beepInterval) { [weak self] in
+            guard let self, self.isAlarming, self.generation == generation else { return }
+            self.playAlarmPulse()
         }
-        RunLoop.main.add(timer, forMode: .common)
-        beepTimer = timer
     }
 
     public func stop() {
         guard isAlarming else { return }
         isAlarming = false
+        activePolicy = nil
+        generation = UUID()
         NotificationCenter.default.removeObserver(
             self, name: NSApplication.didBecomeActiveNotification, object: nil)
-        beepTimer?.invalidate()
-        beepTimer = nil
+        cadence.cancel()
         player.stop()
         onStateChange?(false)
+        onDiagnosticEvent?(.stopped)
     }
 
     /// Internal deterministic cadence seam: tests trigger repeats directly,
     /// avoiding sleeps and audio hardware.
     func playAlarmPulse() {
+        guard isAlarming else { return }
         do {
             try player.play()
+            onDiagnosticEvent?(.mediaPlayed)
         } catch {
+            onDiagnosticEvent?(.playbackFailed(String(describing: error)))
             fallbackBeep()
+            onDiagnosticEvent?(.fallback)
         }
     }
 
     @objc private func handleDidBecomeActive() {
-        guard isAlarming else { return }
+        onDiagnosticEvent?(.activation(activePolicy))
+        guard isAlarming, activePolicy == .onFocusBack else { return }
         stop()
         onFocusBack?()
     }
 
     isolated deinit {
-        beepTimer?.invalidate()
-        beepTimer = nil
+        cadence.cancel()
         NotificationCenter.default.removeObserver(self)
         player.stop()
     }

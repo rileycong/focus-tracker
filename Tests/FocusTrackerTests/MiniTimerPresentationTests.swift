@@ -27,16 +27,19 @@ final class MiniTimerPresentationTests: XCTestCase {
         var completesInline = true
         private(set) var floatedBundleIDs: [String] = []
         private(set) var tiledBundleIDs: [String] = []
+        private(set) var floatedWindowNumbers: [Int] = []
+        private(set) var tiledWindowNumbers: [Int] = []
         private(set) var floatedFrames: [CGRect] = []
         private(set) var tiledFrames: [CGRect] = []
         private var pendingFloats: [@MainActor @Sendable (Bool) -> Void] = []
         private var pendingTiles: [@MainActor @Sendable (Bool) -> Void] = []
 
         func float(
-            bundleID: String,
+            bundleID: String, windowNumber: Int,
             completion: @escaping @MainActor @Sendable (Bool) -> Void
         ) {
             floatedBundleIDs.append(bundleID)
+            floatedWindowNumbers.append(windowNumber)
             floatedFrames.append(observedWindow?.frame ?? .zero)
             if completesInline {
                 completion(true)
@@ -46,10 +49,11 @@ final class MiniTimerPresentationTests: XCTestCase {
         }
 
         func tile(
-            bundleID: String,
+            bundleID: String, windowNumber: Int,
             completion: @escaping @MainActor @Sendable (Bool) -> Void
         ) {
             tiledBundleIDs.append(bundleID)
+            tiledWindowNumbers.append(windowNumber)
             tiledFrames.append(observedWindow?.frame ?? .zero)
             if completesInline {
                 completion(true)
@@ -79,14 +83,14 @@ final class MiniTimerPresentationTests: XCTestCase {
     @MainActor
     private final class NoOpCompactFloating: CompactWindowFloating {
         func float(
-            bundleID: String,
+            bundleID: String, windowNumber: Int,
             completion: @escaping @MainActor @Sendable (Bool) -> Void
         ) {
             completion(false)
         }
 
         func tile(
-            bundleID: String,
+            bundleID: String, windowNumber: Int,
             completion: @escaping @MainActor @Sendable (Bool) -> Void
         ) {
             completion(false)
@@ -420,6 +424,8 @@ final class MiniTimerPresentationTests: XCTestCase {
         controller.setCompact(false)
         XCTAssertEqual(spy.floatedBundleIDs, [AeroSpaceCLI.appBundleID])
         XCTAssertEqual(spy.tiledBundleIDs, [AeroSpaceCLI.appBundleID])
+        XCTAssertEqual(spy.floatedWindowNumbers, [window.windowNumber])
+        XCTAssertEqual(spy.tiledWindowNumbers, [window.windowNumber])
 
         // The break variant (#43) drives the SAME phase-agnostic edges
         // through the shell's resolved compact bit — it inherits the

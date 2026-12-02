@@ -1,75 +1,34 @@
 import SwiftUI
 
-/// The shared choose-existing-vault flow (issue #45, lifting #26's
-/// view-local UI out of `OnboardingView`): folder picker → the pinned
-/// onboarding-level `VaultStructureValidator` pre-check → `.valid` →
-/// `setVaultPath(to:)` (switches immediately; `applyVaultLocation`
-/// recreates both stores and reloads); structure mismatch → the explicit
-/// consent UI (**Scaffold missing folders** / **Cancel** — nothing is
-/// modified before consent, and a declined consent leaves disk, settings
-/// and state untouched); `.nameCollision` → a typed inline error with no
-/// scaffold offer. Picker cancel changes nothing. The `NSOpenPanel` stays
-/// view-layer exactly as in #26 — the model's pinned APIs
-/// (`setVaultPath(to:)`, `selectExistingVault(at:scaffoldMissingWithConsent:)`)
-/// are the only mutation paths, and the degraded-state re-selection flow
-/// elsewhere in `TasksView` keeps its current behavior (out of scope).
-///
-/// Used from BOTH entry points (the pinned extraction shape):
-/// - `.onboardingSection` — embedded in place of `OnboardingView`'s "Use
-///   an existing vault" section: #26's visuals and behavior unchanged
-///   (the section header, description, button and consent card are
-///   verbatim; the existing-path inline messages now render inside the
-///   section — the page-level block they occupied sat directly beneath
-///   it, so the placement is visually equivalent).
-/// - `.switcherSheet` — the app-shell vault-switcher sheet (issue #45),
-///   presented by `FocusTrackerApp` off the model's
-///   `isVaultSwitcherRequested` state: adds the sheet chrome (a "Change
-///   Vault" title, the current-path line, a Cancel control) and clears
-///   the request state on completion/cancel so the sheet dismisses.
-///
-/// Refusal wording (issue #45): the shared flow surfaces the typed
-/// `.refusedWhileSessionActive` outcome with the WIDER per-condition
-/// remedy derivation (`AppModel.vaultSwitchRefusalMessage`) — the menu
-/// item's disabled state is the primary guard; a refusal landing here is
-/// the defensive backstop and is never a silent no-op. Unreachable from
-/// onboarding (onboarding shows solely while unconfigured).
+/// Folder selection is read-only until validation and any required consent.
+/// Onboarding applies a valid folder immediately. Change Vault stages the
+/// selection so the user can review the path and explicitly confirm it.
 struct ChooseVaultView: View {
-
-    /// Where the shared flow is presented from. The flow itself (state,
-    /// picker, pre-check, consent, typed outcomes) is identical in both;
-    /// only the chrome and the dismissal wiring differ.
     enum PresentationContext {
-        /// Embedded in `OnboardingView` — #26's section, verbatim.
         case onboardingSection
-        /// The app-shell vault-switcher sheet (issue #45).
         case switcherSheet
     }
 
-    /// The composition root — `setVaultPath(to:)` and
-    /// `selectExistingVault(at:scaffoldMissingWithConsent:)` are the
-    /// pinned paths.
     let model: AppModel
     let context: PresentationContext
 
-    // MARK: - State (lifted verbatim from OnboardingView, #26)
-
-    /// The folder awaiting the scaffold consent (shown only when the
-    /// pre-check found missing structure — a valid folder applies
-    /// immediately, a collision shows the typed error).
-    @State private var consentRequest: ConsentRequest?
-    /// The inline typed-error surface (the #19 `inlineMessage` pattern).
+    @State private var selectedFolder: FolderSelection?
+    @State private var consentRequest: FolderSelection?
+    @State private var createMissingFolders = false
     @State private var inlineError: String?
-    /// The typed-cancelled confirmation (consent declined — nothing was
-    /// changed).
     @State private var cancelNotice = false
-    /// Guards the buttons while a model operation is in flight.
     @State private var isWorking = false
 
-    /// The pending scaffold-consent decision (pure data — view-local; the
-    /// model re-validates on apply).
-    private struct ConsentRequest {
+    private struct FolderSelection {
         let url: URL
-        let missing: VaultStructureValidator.ValidationOutcome
+        let validation: VaultStructureValidator.ValidationOutcome
+
+        var needsFolders: Bool {
+            switch validation {
+            case .missingTasks, .missingLogs, .bothMissing: true
+            case .valid, .nameCollision: false
+            }
+        }
     }
 
     // MARK: - Body
@@ -102,48 +61,60 @@ struct ChooseVaultView: View {
 
     // MARK: - Switcher sheet chrome (issue #45)
 
-    /// The sheet variant: the same flow with a "Change Vault" title, the
-    /// current-path line (the secondary discoverability surface — the
-    /// primary is the Vault menu's disabled line) and a Cancel control
-    /// that clears the model's request state (the sheet's dismissal).
     private var switcherSheet: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.spacingM) {
-            Text("Change Vault")
-                .font(DesignTokens.sectionFont)
-            Text(currentVaultLine)
-                .font(DesignTokens.annotationFont)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.head)
-                .textSelection(.enabled)
-            Text(
-                "Choose a folder that contains Tasks/ and Logs/ — or one "
-                    + "where they can be scaffolded with your consent.")
-                .font(DesignTokens.annotationFont)
-                .foregroundStyle(.secondary)
-            chooseButton
-            consentIfRequested
-            inlineMessages
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel) {
-                    model.clearVaultSwitchRequest()
+        VaultSettingsPanel(title: "Change Vault", subtitle: currentVaultLine) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Text("Folder")
+                    Button(selectedFolder == nil ? "Choose a folder…" : "Choose another folder…") {
+                        pickExistingVault()
+                    }
                 }
-                .buttonStyle(.bordered)
-                .disabled(isWorking)
+                if let selectedFolder {
+                    Text(displayPath(selectedFolder.url))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if selectedFolder.needsFolders {
+                        Text("This folder is missing " + Self.missingFoldersDescription(selectedFolder.validation) + ".")
+                            .foregroundStyle(.secondary)
+                        Toggle("Create the missing folders", isOn: $createMissingFolders)
+                    }
+                }
+                if let inlineError {
+                    Text(inlineError)
+                        .foregroundStyle(DesignTokens.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
+            .disabled(isWorking)
+        } footer: {
+            Button("Cancel", role: .cancel) {
+                model.clearVaultSwitchRequest()
+            }
+            .keyboardShortcut(.cancelAction)
+            .disabled(isWorking)
+            Button("Switch Vault") {
+                guard let selectedFolder, canSwitchVault else { return }
+                applySelection(selectedFolder, allowScaffolding: createMissingFolders)
+            }
+            .keyboardShortcut(.defaultAction)
+            .disabled(!canSwitchVault)
         }
+        .interactiveDismissDisabled(isWorking)
     }
 
-    /// The current-path line (issue #45): from `model.vaultURL`, with the
-    /// pinned "No vault configured" placeholder while unconfigured (the
-    /// same wording as the Vault menu's disabled line).
+    private var canSwitchVault: Bool {
+        guard let selectedFolder, !isWorking, selectedFolder.validation != .nameCollision else { return false }
+        return !selectedFolder.needsFolders || createMissingFolders
+    }
+
     private var currentVaultLine: String {
-        if let vaultURL = model.vaultURL {
-            "Current: " + vaultURL.path(percentEncoded: false)
-        } else {
-            "No vault configured"
-        }
+        model.vaultURL.map { "Current: " + displayPath($0) } ?? "No vault configured"
+    }
+
+    private func displayPath(_ url: URL) -> String {
+        (url.path(percentEncoded: false) as NSString).abbreviatingWithTildeInPath
     }
 
     // MARK: - Shared flow UI
@@ -166,11 +137,11 @@ struct ChooseVaultView: View {
     /// The explicit consent UI for a structure-mismatch pre-check (pinned:
     /// consent is required before ANY modification; nothing was touched by
     /// the pre-check itself).
-    private func consentView(_ request: ConsentRequest) -> some View {
+    private func consentView(_ request: FolderSelection) -> some View {
         VStack(alignment: .leading, spacing: DesignTokens.spacingS) {
             Text(
                 "“\(request.url.lastPathComponent)” is missing "
-                    + Self.missingFoldersDescription(request.missing) + ".")
+                    + Self.missingFoldersDescription(request.validation) + ".")
                 .font(DesignTokens.bodyFont)
             Text(
                 "Scaffold the missing folders in place? Existing content is "
@@ -179,12 +150,13 @@ struct ChooseVaultView: View {
                 .foregroundStyle(.secondary)
             HStack(spacing: DesignTokens.spacingS) {
                 Button("Scaffold missing folders") {
-                    consentScaffold(request)
+                    applySelection(request, allowScaffolding: true)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(isWorking)
                 Button("Cancel", role: .cancel) {
-                    consentCancel(request)
+                    consentRequest = nil
+                    cancelNotice = true
                 }
                 .buttonStyle(.bordered)
                 .disabled(isWorking)
@@ -215,112 +187,81 @@ struct ChooseVaultView: View {
 
     // MARK: - Actions (the #26 flow, lifted)
 
-    /// The Choose Existing Vault picker + the pinned pre-check: the pure
-    /// validator runs BEFORE any `setVaultPath` and decides the branch.
-    /// The degraded-state re-selection flow elsewhere in `TasksView` keeps
-    /// its current behavior (out of scope).
     private func pickExistingVault() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = false
-        panel.message = "Choose the vault folder that contains Tasks/ and Logs/."
-        panel.prompt = "Choose vault"
+        if context == .switcherSheet {
+            panel.directoryURL = selectedFolder?.url ?? model.vaultURL
+            panel.prompt = "Choose folder"
+        } else {
+            panel.message = "Choose the vault folder that contains Tasks/ and Logs/."
+            panel.prompt = "Choose vault"
+        }
         guard panel.runModal() == .OK, let url = panel.url else { return }
         inlineError = nil
         cancelNotice = false
         consentRequest = nil
+        createMissingFolders = false
 
-        // The pinned pre-check (read-only).
-        let validation = VaultStructureValidator.validate(at: url)
-        switch validation {
+        let folder = FolderSelection(url: url, validation: VaultStructureValidator.validate(at: url))
+        if context == .switcherSheet {
+            selectedFolder = folder
+            if folder.validation == .nameCollision { showCollision(at: url) }
+            return
+        }
+        switch folder.validation {
         case .valid:
-            // The frictionless case: used as-is via setVaultPath exactly as
-            // today (issue #14's .changed semantics) — no consent needed.
-            isWorking = true
-            Task {
-                let outcome = await model.setVaultPath(to: url)
-                switch outcome {
-                case .changed:
-                    finishSwitchIfPresentedAsSheet()
-                case .refusedWhileSessionActive:
-                    inlineError = Self.refusalMessage(for: model)
-                }
-                isWorking = false
-            }
+            applySelection(folder, allowScaffolding: false)
         case .missingTasks, .missingLogs, .bothMissing:
-            // Typed structure mismatch: explicit consent UI before ANY
-            // modification.
-            consentRequest = ConsentRequest(url: url, missing: validation)
+            consentRequest = folder
         case .nameCollision:
-            // Typed inline error; nothing modified; no scaffold offer.
-            inlineError =
-                "“\(url.lastPathComponent)” has a file where its Tasks/ or "
-                + "Logs/ folder should be. Nothing was changed."
+            showCollision(at: url)
         }
     }
 
-    /// The consent path: scaffold ONLY the missing directories (the same
-    /// helper as the create path), then store the path like a normal
-    /// selection.
-    private func consentScaffold(_ request: ConsentRequest) {
+    private func applySelection(_ folder: FolderSelection, allowScaffolding: Bool) {
         consentRequest = nil
         inlineError = nil
         isWorking = true
         Task {
+            defer { isWorking = false }
             do {
                 let outcome = try await model.selectExistingVault(
-                    at: request.url, scaffoldMissingWithConsent: true)
+                    at: folder.url, scaffoldMissingWithConsent: allowScaffolding)
                 switch outcome {
                 case .scaffolded, .selected:
-                    finishSwitchIfPresentedAsSheet()
-                case .cancelled:
-                    cancelNotice = true
+                    if context == .switcherSheet { model.clearVaultSwitchRequest() }
+                case .cancelled(let url):
+                    let updated = FolderSelection(url: url, validation: VaultStructureValidator.validate(at: url))
+                    if context == .switcherSheet {
+                        selectedFolder = updated
+                        createMissingFolders = false
+                    } else if updated.needsFolders {
+                        consentRequest = updated
+                    }
                 case .nameCollision(let url):
-                    inlineError =
-                        "“\(url.lastPathComponent)” has a file where its "
-                        + "Tasks/ or Logs/ folder should be. Nothing was "
-                        + "changed."
+                    if context == .switcherSheet {
+                        selectedFolder = FolderSelection(url: url, validation: .nameCollision)
+                    }
+                    showCollision(at: url)
+                case .refusedWhileManualSessionUnresolved:
+                    inlineError = "Finish or close Log Past Session before changing the vault."
                 case .refusedWhileSessionActive:
                     inlineError = Self.refusalMessage(for: model)
                 }
             } catch {
-                // Non-decision I/O failure — surfaced, never swallowed; the
-                // path was not stored.
                 inlineError = error.localizedDescription
             }
-            isWorking = false
         }
     }
 
-    /// The typed cancelled path: nothing on disk modified, path NOT stored,
-    /// the app stays as it was — confirmed by the model's outcome. The
-    /// sheet stays up showing the cancelled notice (only a successful
-    /// switch completes it).
-    private func consentCancel(_ request: ConsentRequest) {
-        consentRequest = nil
-        inlineError = nil
-        Task {
-            if case .cancelled = (try? await model.selectExistingVault(
-                at: request.url, scaffoldMissingWithConsent: false))
-            {
-                cancelNotice = true
-            }
-        }
-    }
-
-    // MARK: - Helpers
-
-    /// The sheet-context completion (issue #45): a successful switch
-    /// clears the model's request state, dismissing the app-shell sheet.
-    /// In the onboarding embedding this is a no-op — the shell swaps the
-    /// whole view tree to Tasks when the vault state leaves
-    /// `.notConfigured`, so there is nothing to dismiss.
-    private func finishSwitchIfPresentedAsSheet() {
-        if context == .switcherSheet {
-            model.clearVaultSwitchRequest()
-        }
+    private func showCollision(at url: URL) {
+        inlineError =
+            "“\(url.lastPathComponent)” has a file where its Tasks/ or "
+            + "Logs/ folder should be. Nothing was changed."
     }
 
     /// The per-condition refusal wording (issue #45): wider than #26's
@@ -345,5 +286,43 @@ struct ChooseVaultView: View {
             // open it); fail toward the honest empty description.
             "anything"
         }
+    }
+}
+
+
+/// The vault sheets use the same header, dividers, and action row as the
+/// approved workspace panels.
+struct VaultSettingsPanel<Content: View, Footer: View>: View {
+    let title: String
+    var subtitle: String? = nil
+    @ViewBuilder let content: Content
+    @ViewBuilder let footer: Footer
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title)
+                    .font(WorkspaceTypography.font(21, emphasized: true))
+                    .accessibilityAddTraits(.isHeader)
+                if let subtitle {
+                    Text(subtitle)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+            Divider()
+            content
+            Divider()
+            HStack {
+                Spacer()
+                footer
+            }
+        }
+        .font(WorkspaceTypography.font(14))
+        .controlSize(.regular)
+        .padding(24)
+        .frame(width: 468)
+        .background(DesignTokens.background)
     }
 }

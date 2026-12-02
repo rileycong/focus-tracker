@@ -126,6 +126,15 @@ public struct AtomicFileWriter: Sendable {
     /// Throws a typed `AtomicFileWriterError` on any failure; on failure the
     /// target keeps its previous content and no temp file is left behind.
     public func write(_ data: Data, to target: URL, durability: Durability = .standard) throws {
+        try write(data, to: target, durability: durability, createOnly: false, checkingBeforePublish: {})
+    }
+
+    /// Checked publication for the hierarchy catalog. Run the check after
+    /// staging the payload so an abandoned edit never publishes the temp file.
+    func write(
+        _ data: Data, to target: URL, durability: Durability = .standard,
+        createOnly: Bool, checkingBeforePublish: () throws -> Void
+    ) throws {
         let targetPath = target.path(percentEncoded: false)
         guard !target.lastPathComponent.isEmpty else {
             throw AtomicFileWriterError.posixError(
@@ -152,7 +161,9 @@ public struct AtomicFileWriter: Sendable {
 
         do {
             try hook?(.tempCreated(tempURL))
-            try publishTemp(tempPath, over: targetPath)
+            try publishTemp(
+                tempPath, over: targetPath, createOnly: createOnly,
+                checkingBeforePublish: checkingBeforePublish)
         } catch {
             cleanupTemp(atPath: tempPath)
             throw error
@@ -211,11 +222,20 @@ public struct AtomicFileWriter: Sendable {
     }
 
     /// Publishes the temp file with a single atomic rename over the target.
-    private func publishTemp(_ tempPath: String, over targetPath: String) throws {
+    private func publishTemp(
+        _ tempPath: String, over targetPath: String, createOnly: Bool, checkingBeforePublish: () throws -> Void
+    ) throws {
         try hook?(.beforeRename)
-        guard Darwin.rename(tempPath, targetPath) == 0 else {
-            throw AtomicFileWriterError.renameFailed(
-                code: Self.currentPOSIXCode(), path: targetPath)
+        try checkingBeforePublish()
+        let result = createOnly
+            ? Darwin.renamex_np(tempPath, targetPath, Self.renameExclFlag)
+            : Darwin.rename(tempPath, targetPath)
+        guard result == 0 else {
+            let code = Self.currentPOSIXCode()
+            if createOnly, code == .EEXIST || code == .ENOTEMPTY {
+                throw AtomicFileWriterError.destinationExists(path: targetPath)
+            }
+            throw AtomicFileWriterError.renameFailed(code: code, path: targetPath)
         }
     }
 
@@ -276,6 +296,10 @@ public struct AtomicFileWriter: Sendable {
     /// - On success the source no longer exists; on any failure the source is
     ///   untouched — a rename happens whole or not at all, never half-moved.
     public func move(from source: URL, to destination: URL) throws {
+        try move(from: source, to: destination, requireExclusiveRename: false)
+    }
+
+    func move(from source: URL, to destination: URL, requireExclusiveRename: Bool) throws {
         let sourcePath = source.path(percentEncoded: false)
         let destinationPath = destination.path(percentEncoded: false)
         if source.standardizedFileURL.path(percentEncoded: false)
@@ -302,6 +326,9 @@ public struct AtomicFileWriter: Sendable {
             // The source disappeared between the existence check and the rename.
             throw AtomicFileWriterError.fileMissing(path: sourcePath)
         case .EINVAL, .ENOSYS:
+            guard !requireExclusiveRename else {
+                throw AtomicFileWriterError.renameFailed(code: code, path: destinationPath)
+            }
             // RENAME_EXCL unsupported on this filesystem; the pre-check above
             // already established the destination is absent.
             guard Darwin.rename(sourcePath, destinationPath) == 0 else {

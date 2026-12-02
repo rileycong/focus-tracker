@@ -12,52 +12,148 @@ struct TaskFormRequest: Identifiable {
 
     let id = UUID()
     let mode: Mode
+    var context: UUID? = nil
+    var workspaceScope: TaskPresentationScope? = nil
+    var workspacePlacementLabel: String? = nil
 }
 
-/// The create/edit task form (issue #16, PRD §6, §8.5): one sheet capturing
-/// every top-level task field — title, categories (token field with inline
-/// creation from the inventory + free typing), status (all five, default
-/// `To Do`), project (picker of existing + free-text new), priority, effort,
-/// deadline and notes — persisting through `AppModel` → `VaultStore` (#7).
-/// The form never touches the filesystem directly (PRD §3.1, §18).
-///
-/// # Presentation (documented choice)
-/// A **sheet** over the Tasks window: a half-completed form must survive
-/// clicks elsewhere, which rules out a popover (popovers dismiss on any
-/// outside interaction and would silently discard the user's edits); the
-/// dimmed inventory stays visible behind the sheet for context.
-///
-/// # Entry points (documented choice)
-/// - **Create:** the Tasks-view toolbar "New Task" button (⌘N) and the
-///   "New Task…" row context menu.
-/// - **Edit:** the toolbar "Edit" button (⌘E, enabled while a task is
-///   selected) and the "Edit Task…" row context menu. Double-click is
-///   deliberately not wired: a single click already toggles row selection
-///   (#15), and layering a double-click gesture on top makes both harder to
-///   use; selection-then-Edit is unambiguous.
-///
-/// # Documented readings/behaviors
-/// - **Status:** all five statuses (§6.5) are selectable — including `Done` —
-///   because PRD §8.5 says "status required", not "status restricted"; the
-///   default for a new task is `To Do`.
-/// - **Title change (edit mode):** only the display title changes — the
-///   file on disk keeps its name, by design (#7 `update` never re-derives
-///   the filename from the title; re-slugging is the separate `rename` API,
-///   which this form does not call). A caption in the form says so.
-/// - **Inline categories (§6.3):** typing a new name and pressing Enter or
-///   a comma creates a token; whitespace-only input creates nothing;
-///   duplicates (case-insensitive) are not added twice. A pending draft is
-///   committed on save so a half-typed category is not lost.
-/// - **Project (§6.4):** the picker's choice — an existing project, a typed
-///   new-project name, or None — flows into the form state as it changes
-///   (`applyProjectChoice`) and again at save time, so it always reaches
-///   the saved task in both create and edit modes; None clears the project
-///   (nil, not an empty string).
-/// - **Keyboard:** Enter triggers the default (save) action — it only
-///   closes the form when the form is valid; Esc cancels.
-/// - Validation errors are shown inline next to their fields and block the
-///   save (the form stays open); store errors surface inline too. On
-///   success the form closes.
+enum TaskEditorPresentation {
+    case sheet
+    case inline(metrics: TaskWorkspaceMetrics, onClose: () -> Void)
+
+    var metrics: TaskWorkspaceMetrics? {
+        if case .inline(let metrics, _) = self { return metrics }
+        return nil
+    }
+
+    @MainActor
+    func close(using dismiss: DismissAction) {
+        switch self {
+        case .sheet: dismiss()
+        case .inline(_, let onClose): onClose()
+        }
+    }
+}
+
+struct TaskEditorChrome<Fields: View, Footer: View>: View {
+    let presentation: TaskEditorPresentation
+    let heading: String
+    let subtitle: String?
+    let identifier: String
+    @ViewBuilder let fields: Fields
+    @ViewBuilder let footer: Footer
+
+    var body: some View {
+        switch presentation {
+        case .sheet:
+            VStack(alignment: .leading, spacing: 14) {
+                Text(heading)
+                    .font(WorkspaceTypography.font(17, emphasized: true))
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier(identifier)
+                if let subtitle { Text(subtitle).foregroundStyle(.secondary) }
+                ScrollView {
+                    fields.padding(2)
+                }
+                .frame(maxHeight: 440)
+                footer
+            }
+            .font(WorkspaceTypography.font(14))
+            .controlSize(.regular)
+            .padding(24)
+            .frame(width: 440)
+        case .inline(let metrics, _):
+            VStack(spacing: 0) {
+                footer
+                    .font(metrics.supporting)
+                    .frame(maxWidth: metrics.detailWidth)
+                    .padding(.horizontal, metrics.inset)
+                    .padding(.vertical, metrics.headerGap)
+                    .frame(maxWidth: .infinity)
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: metrics.sectionGap) {
+                        fields
+                    }
+                    .frame(maxWidth: metrics.detailWidth, alignment: .leading)
+                    .padding(.horizontal, metrics.inset)
+                    .padding(.vertical, metrics.sectionGap)
+                    .frame(maxWidth: .infinity)
+                }
+                .font(metrics.formControl)
+            }
+        }
+    }
+}
+
+private extension TaskWorkspaceMetrics {
+    var editorTitleLineHeight: CGFloat { (29 + (taskSize - 15) * 2.25) * 1.35 }
+}
+
+struct TaskEditorTitleAppearance: ViewModifier {
+    let metrics: TaskWorkspaceMetrics?
+    let focused: Bool
+
+    func body(content: Content) -> some View {
+        if let metrics {
+            content
+                .font(metrics.title)
+                .textFieldStyle(.plain)
+                .frame(minHeight: metrics.editorTitleLineHeight)
+                .padding(.horizontal, metrics.itemGap)
+                .padding(.vertical, metrics.lineGap)
+                .background(DesignTokens.workspaceSidebar, in: RoundedRectangle(cornerRadius: 6))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(focused ? DesignTokens.focusRing.opacity(0.8) : .white.opacity(0.24))
+                        .allowsHitTesting(false)
+                }
+        } else {
+            content
+                .font(WorkspaceTypography.font(14))
+                .textFieldStyle(.roundedBorder)
+        }
+    }
+}
+
+struct TaskEditorDescription: View {
+    @Binding var markdown: String
+    let loading: Bool
+    let error: String?
+    let identifier: String
+    var fontSize: CGFloat = 15
+    var headingFont: Font? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Description (Markdown)").font(headingFont)
+            if loading {
+                ProgressView()
+            } else if let error {
+                Text(error)
+                    .foregroundStyle(.secondary)
+            } else {
+                TextEditor(text: $markdown)
+                    .font(.system(size: fontSize))
+                    .scrollContentBackground(.hidden)
+                    .padding(3)
+                    .frame(height: 150)
+                    .background(Color(white: 0.10), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(.white.opacity(0.24))
+                            .allowsHitTesting(false)
+                    }
+                    .accessibilityLabel("Description (Markdown)")
+                    .accessibilityIdentifier(identifier)
+            }
+        }
+    }
+}
+
+/// Creates a task in its selected Space or Project and edits the selected
+/// task in detail. The form sends metadata and the captured Markdown
+/// revision together so a stale description cannot partially save a task.
 struct TaskFormView: View {
 
     /// Create or edit (which task to pre-fill and preserve identity fields
@@ -69,11 +165,16 @@ struct TaskFormView: View {
     /// Distinct project names across the current inventory (the project
     /// picker's existing entries).
     let knownProjectNames: [String]
+    let workspacePlacementLabel: String?
+    let catalog: TaskWorkspaceCatalog?
+    let loadMarkdown: (() async throws -> TaskMarkdownDraft)?
+    let presentation: TaskEditorPresentation
     /// Persists the built task (create or update — chosen by the caller from
     /// the mode) through `AppModel`. Thrown errors surface inline.
-    let onSave: (TaskItem) async throws -> Void
+    let onSave: (TaskItem, TaskPresentationScope?, TaskEditorMarkdown?) async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var titleFocused: Bool
 
     @State private var state: TaskFormState
     @State private var hasDeadline: Bool
@@ -83,6 +184,11 @@ struct TaskFormView: View {
     @State private var showValidationErrors = false
     @State private var isSaving = false
     @State private var saveErrorMessage: String?
+    @State private var completionInputError: String?
+    @State private var scope: TaskPresentationScope
+    @State private var markdown = ""
+    @State private var markdownDraft: TaskMarkdownDraft?
+    @State private var markdownError: String?
 
     /// The project picker's selection shape (issue #16: optional project —
     /// existing projects from the inventory + free-text entry for a new
@@ -94,12 +200,22 @@ struct TaskFormView: View {
         mode: TaskFormRequest.Mode,
         knownCategoryNames: [String],
         knownProjectNames: [String],
-        onSave: @escaping (TaskItem) async throws -> Void
+        workspacePlacementLabel: String? = nil,
+        catalog: TaskWorkspaceCatalog? = nil,
+        scope: TaskPresentationScope? = nil,
+        presentation: TaskEditorPresentation = .sheet,
+        loadMarkdown: (() async throws -> TaskMarkdownDraft)? = nil,
+        onSave: @escaping (TaskItem, TaskPresentationScope?, TaskEditorMarkdown?) async throws -> Void
     ) {
         self.mode = mode
         self.knownCategoryNames = knownCategoryNames
         self.knownProjectNames = knownProjectNames
+        self.workspacePlacementLabel = workspacePlacementLabel
+        self.catalog = catalog
+        self.loadMarkdown = loadMarkdown
+        self.presentation = presentation
         self.onSave = onSave
+        _scope = State(initialValue: scope == .all ? .unassigned : (scope ?? .unassigned))
 
         let initialState: TaskFormState
         switch mode {
@@ -115,70 +231,86 @@ struct TaskFormView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-                .overlay(DesignTokens.divider)
-            ScrollView {
-                VStack(alignment: .leading, spacing: DesignTokens.spacingM) {
+        TaskEditorChrome(presentation: presentation, heading: modeTitle, subtitle: nil, identifier: "taskForm.title") {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 14) {
                     titleField
                     categoriesField
-                    statusField
-                    projectField
-                    priorityAndEffortField
-                    deadlineField
-                    notesField
-                    if let saveErrorMessage {
-                        inlineError(saveErrorMessage)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 10, alignment: .topLeading)],
+                              alignment: .leading, spacing: 14) {
+                        statusField
+                        priorityField
+                        effortField
+                        deadlineField
+                        placementField
+                    }
+                    if state.status == .done {
+                        CompletionDateField(date: $state.completedAt, validationError: $completionInputError)
                     }
                 }
-                .padding(DesignTokens.spacingL)
+                if presentation.metrics != nil { Divider() }
+                TaskEditorDescription(
+                    markdown: $markdown, loading: loadingMarkdown, error: markdownError,
+                    identifier: "taskForm.description", fontSize: presentation.metrics?.taskSize ?? 15,
+                    headingFont: presentation.metrics?.heading)
+                if case .edit(let original) = mode, original.notes != nil {
+                    DisclosureGroup("Legacy Notes") { notesField }
+                        .foregroundStyle(.secondary)
+                }
+                if let saveErrorMessage { inlineError(saveErrorMessage) }
             }
-            Divider()
-                .overlay(DesignTokens.divider)
+            .disabled(isSaving)
+        } footer: {
             footer
         }
         .background(DesignTokens.background)
-        .frame(width: 470)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(Text(modeTitle))
+        .interactiveDismissDisabled(isSaving)
+        .task { titleFocused = true }
+        .task { await prepareMarkdown() }
+        .onChange(of: state.status) { old, new in
+            completionInputError = nil
+            if new == .done, old != .done { state.completedAt = Date() }
+            if new != .done { state.completedAt = nil }
+        }
     }
 
-    // MARK: - Chrome
-
-    private var modeTitle: String {
-        if case .edit = mode { return "Edit Task" }
-        return "New Task"
+    private var creating: Bool {
+        if case .create = mode { return true }
+        return false
     }
 
-    private var header: some View {
-        Text(modeTitle)
-            .font(DesignTokens.sheetHeaderFont)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, DesignTokens.spacingL)
-            .padding(.vertical, DesignTokens.spacingM)
+    private var modeTitle: String { creating ? "New Task" : "Edit Task" }
+
+    private var loadingMarkdown: Bool { loadMarkdown != nil && markdownDraft == nil && markdownError == nil }
+
+    private func prepareMarkdown() async {
+        guard let loadMarkdown, markdownDraft == nil else { return }
+        do {
+            let draft = try await loadMarkdown()
+            markdown = draft.markdown
+            markdownDraft = draft
+        } catch {
+            markdownError = "Could not read the description."
+        }
     }
 
     private var footer: some View {
         HStack {
-            if case .edit = mode {
-                Text("Changing the title does not rename the task's file on disk.")
-                    .font(DesignTokens.annotationFont)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button("Cancel", role: .cancel) { dismiss() }
+            if presentation.metrics == nil { Spacer() }
+            Button("Cancel", role: .cancel) { presentation.close(using: dismiss) }
                 .keyboardShortcut(.cancelAction)
-            Button(saveButtonTitle, action: save)
-                .keyboardShortcut(.defaultAction)
                 .disabled(isSaving)
+                .accessibilityIdentifier("taskForm.cancel")
+            if presentation.metrics != nil { Spacer() }
+            Button(saveButtonTitle, action: save)
+                .keyboardShortcut(presentation.metrics == nil ? .defaultAction : KeyboardShortcut("s", modifiers: .command))
+                .disabled(isSaving || loadingMarkdown || completionInputError != nil)
+                .accessibilityIdentifier("taskForm.save")
         }
-        .padding(.horizontal, DesignTokens.spacingL)
-        .padding(.vertical, DesignTokens.spacingM)
     }
 
     private var saveButtonTitle: String {
-        if case .edit = mode { return "Save Changes" }
+        if case .edit = mode { return presentation.metrics == nil ? "Save Changes" : "Save" }
         return "Create Task"
     }
 
@@ -186,10 +318,12 @@ struct TaskFormView: View {
 
     private var titleField: some View {
         VStack(alignment: .leading, spacing: DesignTokens.spacingXS) {
-            Text("Title")
-                .font(DesignTokens.statusGroupFont)
+            if presentation.metrics == nil { Text("Title") }
             TextField("Task title", text: $state.title)
-                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("taskForm.taskTitle")
+                .modifier(TaskEditorTitleAppearance(metrics: presentation.metrics, focused: titleFocused))
+                .focused($titleFocused)
+                .onSubmit { if creating { save() } }
             if showValidationErrors && !state.hasValidTitle {
                 inlineError("A title is required (whitespace-only counts as empty).")
             }
@@ -199,14 +333,16 @@ struct TaskFormView: View {
     private var categoriesField: some View {
         VStack(alignment: .leading, spacing: DesignTokens.spacingXS) {
             Text("Categories")
-                .font(DesignTokens.statusGroupFont)
-            HStack(spacing: DesignTokens.spacingS) {
+            HStack(spacing: 6) {
                 TextField("Add a category…", text: $state.categoryDraft)
                     .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("taskForm.categoriesDraft")
                     .onSubmit { state.commitWholeDraft() }
                     .onChange(of: state.categoryDraft) { _, draft in
                         if draft.contains(",") { state.commitCompletedCategorySegments() }
                     }
+                Button("Add") { state.commitWholeDraft() }
+                    .disabled(state.categoryDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 if !categorySuggestions.isEmpty {
                     Menu {
                         ForEach(categorySuggestions, id: \.self) { name in
@@ -222,15 +358,12 @@ struct TaskFormView: View {
                 }
             }
             if !state.categoryNames.isEmpty {
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 90), alignment: .leading)],
-                    alignment: .leading,
-                    spacing: DesignTokens.spacingXS
-                ) {
-                    ForEach(state.categoryNames, id: \.self) { name in
-                        categoryToken(name)
+                ScrollView(.horizontal) {
+                    HStack(spacing: 6) {
+                        ForEach(state.categoryNames, id: \.self) { name in categoryToken(name) }
                     }
                 }
+                .scrollIndicators(.never)
             }
             if showValidationErrors && !state.hasValidCategories {
                 inlineError("Add at least one category.")
@@ -239,24 +372,12 @@ struct TaskFormView: View {
     }
 
     private func categoryToken(_ name: String) -> some View {
-        HStack(spacing: DesignTokens.spacingXS) {
-            Text(name)
-                .font(DesignTokens.chipFont)
-                .lineLimit(1)
-            Button {
-                state.removeCategory(name)
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: DesignTokens.chipRemoveIconSize))
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .help("Remove category")
+        Button {
+            state.removeCategory(name)
+        } label: {
+            Label(name, systemImage: "xmark.circle")
         }
-        .padding(.horizontal, DesignTokens.spacingS)
-        .padding(.vertical, DesignTokens.spacingXS)
-        .background(DesignTokens.chipBackground)
-        .cornerRadius(DesignTokens.cornerRadius)
+        .accessibilityLabel("Remove \(name)")
     }
 
     /// Existing inventory categories not already committed as tokens.
@@ -266,8 +387,7 @@ struct TaskFormView: View {
 
     private var statusField: some View {
         VStack(alignment: .leading, spacing: DesignTokens.spacingXS) {
-            Text("Status")
-                .font(DesignTokens.statusGroupFont)
+            Text("Status").foregroundStyle(.secondary)
             // All five statuses selectable — including `Done` (§8.5 says
             // "status required", not "status restricted"); default `To Do`.
             Picker("Status", selection: $state.status) {
@@ -275,6 +395,7 @@ struct TaskFormView: View {
                     Text(status.rawValue).tag(status)
                 }
             }
+            .accessibilityIdentifier("taskForm.status")
             .pickerStyle(.menu)
             .labelsHidden()
         }
@@ -323,59 +444,106 @@ struct TaskFormView: View {
         return knownProjectNames
     }
 
-    private var priorityAndEffortField: some View {
-        HStack(alignment: .top, spacing: DesignTokens.spacingL) {
-            VStack(alignment: .leading, spacing: DesignTokens.spacingXS) {
-                Text("Priority")
-                    .font(DesignTokens.statusGroupFont)
-                Picker("Priority", selection: $state.priority) {
-                    Text("None").tag(Priority?.none)
-                    ForEach(Priority.allCases, id: \.self) { priority in
-                        Text(priority.rawValue).tag(Priority?.some(priority))
-                    }
+    private var priorityField: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Priority").foregroundStyle(.secondary)
+            Picker("Priority", selection: $state.priority) {
+                Text("None").tag(Priority?.none)
+                ForEach(Priority.allCases, id: \.self) { priority in
+                    Text(priority.rawValue.capitalized).tag(Priority?.some(priority))
                 }
-                .pickerStyle(.menu)
-                .labelsHidden()
             }
-            VStack(alignment: .leading, spacing: DesignTokens.spacingXS) {
-                Text("Effort")
-                    .font(DesignTokens.statusGroupFont)
-                Picker("Effort", selection: $state.effort) {
-                    Text("None").tag(Effort?.none)
-                    ForEach(Effort.allCases, id: \.self) { effort in
-                        Text(effort.rawValue).tag(Effort?.some(effort))
-                    }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .accessibilityIdentifier("taskForm.priority")
+        }
+    }
+
+    private var effortField: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Effort").foregroundStyle(.secondary)
+            Picker("Effort", selection: $state.effort) {
+                Text("None").tag(Effort?.none)
+                ForEach(Effort.allCases, id: \.self) { effort in
+                    Text(effort.rawValue).tag(Effort?.some(effort))
                 }
-                .pickerStyle(.menu)
-                .labelsHidden()
             }
-            Spacer()
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .accessibilityIdentifier("taskForm.effort")
         }
     }
 
     private var deadlineField: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.spacingXS) {
-            Toggle("Deadline", isOn: $hasDeadline)
-                .font(DesignTokens.statusGroupFont)
-                .onChange(of: hasDeadline) { _, isOn in
-                    if isOn {
-                        if state.deadline == nil {
-                            let day = FormDeadline.canonical(from: .now)
-                            deadlinePick = day
-                            state.deadline = day
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Deadline").foregroundStyle(.secondary)
+            if hasDeadline {
+                DatePicker("Deadline", selection: $deadlinePick, displayedComponents: [.date])
+                    .labelsHidden()
+                    .accessibilityIdentifier("taskForm.deadline")
+                    .onChange(of: deadlinePick) { _, picked in state.deadline = FormDeadline.canonical(from: picked) }
+            }
+            Button(hasDeadline ? "Clear deadline" : "Set deadline") {
+                if hasDeadline {
+                    state.deadline = nil
+                } else {
+                    let day = FormDeadline.canonical(from: .now)
+                    deadlinePick = day
+                    state.deadline = day
+                }
+                hasDeadline.toggle()
+            }
+            .font(.system(size: 13))
+        }
+    }
+
+    @ViewBuilder private var placementField: some View {
+        if let catalog, creating {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Placement").foregroundStyle(.secondary)
+                Picker("Placement", selection: $scope) {
+                    Text("No Project").tag(TaskPresentationScope.unassigned)
+                    Section("Projects") {
+                        ForEach(catalog.projects) { project in
+                            Text(placementLabel(.project(project.id), in: catalog)).tag(TaskPresentationScope.project(project.id))
                         }
-                    } else {
-                        state.deadline = nil
+                    }
+                    Section("Directly in a Space") {
+                        ForEach(catalog.spaces) { space in
+                            Text(space.name).tag(TaskPresentationScope.space(space.id))
+                        }
                     }
                 }
-            DatePicker(
-                "Deadline", selection: $deadlinePick,
-                displayedComponents: [.date])
                 .labelsHidden()
-                .disabled(!hasDeadline)
-                .onChange(of: deadlinePick) { _, picked in
-                    state.deadline = FormDeadline.canonical(from: picked)
-                }
+                .accessibilityIdentifier("taskForm.placement")
+            }
+        } else if let catalog, case .edit(let task) = mode {
+            let label: String = switch catalog.membershipByTaskID[task.id] {
+            case .space(let id): placementLabel(.space(id), in: catalog)
+            case .project(let id, _): placementLabel(.project(id), in: catalog)
+            case .none, .unassigned, .unresolved: "No Project"
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Placement").foregroundStyle(.secondary)
+                Text(label)
+            }
+        } else if let workspacePlacementLabel {
+            LabeledContent("Placement", value: workspacePlacementLabel)
+        } else {
+            projectField
+        }
+    }
+
+    private func placementLabel(_ scope: TaskPresentationScope, in catalog: TaskWorkspaceCatalog) -> String {
+        switch scope {
+        case .space(let id): return catalog.spaces.first { $0.id == id }?.name ?? "No Project"
+        case .project(let id):
+            guard let project = catalog.projects.first(where: { $0.id == id }) else { return "No Project" }
+            if let space = catalog.spaces.first(where: { $0.id == project.spaceID }) {
+                return "\(space.name) / \(project.name)"
+            }
+            return project.name
+        case .all, .unassigned: return "No Project"
         }
     }
 
@@ -405,7 +573,7 @@ struct TaskFormView: View {
     // MARK: - Saving
 
     private func save() {
-        guard !isSaving else { return }
+        guard !isSaving, !loadingMarkdown, completionInputError == nil else { return }
         // A pending category draft commits on save so a half-typed name is
         // not silently lost (documented).
         state.commitWholeDraft()
@@ -413,7 +581,9 @@ struct TaskFormView: View {
         // the onChange handlers keep it in sync live; this is the save-time
         // guarantee that the chosen project (existing, new, or None)
         // reaches the saved task in both create and edit modes (issue #16).
-        state.applyProjectChoice(projectChoice, newProjectName: newProjectName)
+        if catalog == nil, workspacePlacementLabel == nil {
+            state.applyProjectChoice(projectChoice, newProjectName: newProjectName)
+        }
         guard state.isValid else {
             showValidationErrors = true
             return
@@ -433,12 +603,15 @@ struct TaskFormView: View {
             isSaving = false
             return
         }
+        let change: TaskEditorMarkdown? = creating
+            ? .create(markdown) : markdownDraft.map { .edit(markdown, replacing: $0) }
+        let selectedScope = catalog != nil && creating ? scope : nil
         Task {
             do {
-                try await onSave(task)
-                dismiss()
+                try await onSave(task, selectedScope, change)
+                presentation.close(using: dismiss)
             } catch {
-                saveErrorMessage = error.localizedDescription
+                saveErrorMessage = String(describing: error)
                 isSaving = false
             }
         }
@@ -454,5 +627,6 @@ struct TaskFormView: View {
                 .foregroundStyle(DesignTokens.overdue)
         }
         .font(DesignTokens.annotationFont)
+        .accessibilityIdentifier("taskForm.error")
     }
 }

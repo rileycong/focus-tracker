@@ -238,10 +238,12 @@ final class VaultStoreTransitionTests: XCTestCase {
         // so completing it must NOT complete "Draft OKRs" or the task.
         var expected = try await unwrapOwningTask(Self.mapKeyResultsID, from: store)
 
-        let outcome = try await store.complete(Self.mapKeyResultsID)
+        // #59 explicitly amends completion to record the event instant too.
+        let finished = Date(timeIntervalSince1970: 1_800_000_000)
+        let outcome = try await store.complete(Self.mapKeyResultsID, at: finished, now: finished)
 
         XCTAssertEqual(outcome, .transitioned([Self.mapKeyResultsID]))
-        expected = expected.applying(status: .done, to: [Self.mapKeyResultsID])
+        expected = expected.applyingCompletion(finished, to: [Self.mapKeyResultsID])
         try await assertParseBackEqual(expected, fileName: "Plan Q4 roadmap.md", store: store)
         XCTAssertEqual(expected.status, .inProgress)
         XCTAssertEqual(

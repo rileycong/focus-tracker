@@ -8,6 +8,9 @@ packages:
   Yams:
     url: https://github.com/jpsim/Yams
     from: 5.3.1
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.10.1
   # Issue #49: the platform-agnostic sync core — a LOCAL SwiftPM package
   # (contract §2.7; Foundation only, XCTest-able without AppKit).
   SyncCore:
@@ -30,13 +33,18 @@ targets:
         PRODUCT_MODULE_NAME: FocusTracker
         # Issue #55: single source of truth for the release version
         # (scripts/build-release.sh reads it back from the built plist).
-        MARKETING_VERSION: "1.0.1"
-        CURRENT_PROJECT_VERSION: "2"
+        MARKETING_VERSION: "2.0.3"
+        CURRENT_PROJECT_VERSION: "6"
     sources:
-      - Sources/FocusTracker
+      - path: Sources/FocusTracker
+        excludes: [WorkspaceFonts]
+      - path: Sources/FocusTracker/WorkspaceFonts
+        type: folder
+        buildPhase: resources
     dependencies:
       - package: Yams
       - package: SyncCore
+      - package: Sparkle
       - sdk: AVFoundation.framework
     info:
       path: Sources/FocusTracker/Info.plist
@@ -48,6 +56,12 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSApplicationCategoryType: public.app-category.productivity
+        SUFeedURL: https://github.com/rileycong/focus-tracker/releases/latest/download/appcast.xml
+        SUPublicEDKey: 4mjMrVNOBey8r9HtN5CrZlTMEya0WpPn7PW9txprqRo=
+        SUEnableAutomaticChecks: true
+        SUAutomaticallyUpdate: false
+        SUVerifyUpdateBeforeExtraction: true
+        SURequireSignedFeed: true
   FocusTrackerTests:
     type: bundle.unit-test
     platform: macOS

@@ -89,12 +89,26 @@ struct MiniTimerView: View {
     /// at the default size so the first render is already correct.
     @State private var containerSize = MiniTimerWindowLayout.contentSize
 
+    private func requestEndSession() {
+        if model.beginEndSessionConfirmation() {
+            showsEndConfirmation = true
+        }
+    }
+
+    private var keyboardActions: [AppKeyboardCommand: () -> Void] {
+        guard case .timerView = model.appPhase, !showsEndConfirmation else { return [:] }
+        return [.pauseResume: togglePause,
+            .endSessionOrBreak: requestEndSession,
+            .toggleMini: restoreFullTimer]
+    }
+
     var body: some View {
         VStack(spacing: DesignTokens.spacingS) {
             displayArea
             controls
         }
-        .padding(DesignTokens.spacingM)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
         // Fill the resizable compact window (issue #28) instead of pinning the #21
         // fixed frame; content centers in the larger card at big sizes.
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -117,6 +131,7 @@ struct MiniTimerView: View {
                 "The session ends now. A short wrap-up form opens before the app returns to the tasks."
             )
         }
+        .focusedSceneValue(\.appKeyboardActions, keyboardActions)
         .task {
             // The #33 expiry watch (issue #33): the same ~1 s idempotent
             // loop the full `TimerView` runs, so mini mode is covered too —
@@ -154,9 +169,10 @@ struct MiniTimerView: View {
     /// the always-visible affordance). The control row is deliberately
     /// outside this gesture so Pause/End taps never restore.
     private var displayArea: some View {
-        VStack(spacing: DesignTokens.spacingXS) {
+        VStack(spacing: 4) {
             Text(displayTitle)
-                .font(DesignTokens.statusGroupFont)
+                .font(WorkspaceTypography.font(12, emphasized: true))
+                .accessibilityAddTraits(.isHeader)
                 .lineLimit(1)
                 // #28 graceful narrow-width degradation: scale, never clip
                 // or overlap (the floor keeps long "Parent › Child" chains
@@ -165,12 +181,8 @@ struct MiniTimerView: View {
             TimelineView(.periodic(from: .now, by: 1)) { _ in
                 let state = displayState()
                 Text(state.countdownText)
-                    .font(.system(
-                        size: MiniTimerWindowLayout.countdownFontSize(
-                            forContentSize: containerSize),
-                        weight: .thin,
-                        design: .monospaced))
-                    .monospacedDigit()
+                    .font(DesignTokens.sessionCountdownFont(MiniTimerWindowLayout.countdownFontSize(
+                            forContentSize: containerSize)))
                     .lineLimit(1)
                     // #28: the pure helper picks the size for the window;
                     // the scale factor is the belt-and-braces guarantee that
@@ -182,8 +194,8 @@ struct MiniTimerView: View {
             // The lifted #20 snapshot; omitted entirely when it was
             // unavailable (graceful omission, same semantics as #20).
             if let number = model.sessionNumberToday {
-                Text("Session \(number) today")
-                    .font(DesignTokens.annotationFont)
+                Text(displayState().isPaused ? "Paused · Session \(number) today" : "Session \(number) today")
+                    .font(WorkspaceTypography.font(11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.5)
@@ -205,9 +217,7 @@ struct MiniTimerView: View {
                     systemImage: displayState().isPaused ? "play.fill" : "pause.fill")
             }
             Button(role: .destructive) {
-                if model.beginEndSessionConfirmation() {
-                    showsEndConfirmation = true
-                }
+                requestEndSession()
             } label: {
                 Label("End", systemImage: "stop.fill")
             }
@@ -220,7 +230,9 @@ struct MiniTimerView: View {
             }
             .help("Restore the full timer")
         }
+        .buttonStyle(.bordered)
         .controlSize(.small)
+        .font(WorkspaceTypography.font(12))
     }
 
     /// The visible shape of the borderless compact window: a rounded dark card
@@ -228,11 +240,11 @@ struct MiniTimerView: View {
     /// so these corners are the real window corners).
     private var miniBackground: some View {
         RoundedRectangle(cornerRadius: DesignTokens.panelCornerRadius, style: .continuous)
-            .fill(DesignTokens.background)
+            .fill(DesignTokens.workspaceSidebar)
             .overlay(
                 RoundedRectangle(
                     cornerRadius: DesignTokens.panelCornerRadius, style: .continuous)
-                    .strokeBorder(DesignTokens.divider, lineWidth: 1))
+                    .strokeBorder(.white.opacity(0.12), lineWidth: 1))
             .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
     }
 

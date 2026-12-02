@@ -110,26 +110,43 @@ struct TimerView: View {
 
     @State private var showsEndConfirmation = false
 
+    private func requestEndSession() {
+        if model.beginEndSessionConfirmation() {
+            showsEndConfirmation = true
+        }
+    }
+
+    private var keyboardActions: [AppKeyboardCommand: () -> Void] {
+        guard case .timerView = model.appPhase, !showsEndConfirmation else { return [:] }
+        return [.pauseResume: togglePause,
+            .endSessionOrBreak: requestEndSession,
+            .toggleMini: model.collapseToMiniTimer]
+    }
+
     var body: some View {
         GeometryReader { geometry in
-            // Pinned sizing (issue #20 criterion 2): diameter ≈ min(w, h) * 0.6.
-            let diameter = min(geometry.size.width, geometry.size.height) * 0.6
-            VStack(spacing: DesignTokens.spacingL) {
-                titleBlock
-                if !context.categories.isEmpty {
-                    categoryChips
+            let diameter = SessionRingLayout.diameter(for: geometry.size)
+            ScrollView {
+                VStack(spacing: 0) {
+                    titleBlock
+                    if let number = model.sessionNumberToday {
+                        Text("Session \(number) today")
+                            .font(WorkspaceTypography.font(12))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 15)
+                    }
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        ringBlock(diameter: diameter)
+                    }
+                    .padding(.top, 11)
+                    controls
+                        .padding(.top, 14)
                 }
-                if let number = model.sessionNumberToday {
-                    Text("Session \(number) today")
-                        .font(DesignTokens.annotationFont)
-                        .foregroundStyle(.secondary)
-                }
-                TimelineView(.periodic(from: .now, by: 1)) { _ in
-                    ringBlock(diameter: diameter)
-                }
-                controls
+                .frame(maxWidth: 560)
+                .padding(.horizontal, DesignTokens.spacingL)
+                .padding(.vertical, DesignTokens.spacingM)
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .expiryAlarmShake(isActive: model.isExpiryAlarmActive)
         }
         .background(DesignTokens.background)
@@ -145,6 +162,7 @@ struct TimerView: View {
                 "The session ends now. A short wrap-up form opens before the app returns to the tasks."
             )
         }
+        .focusedSceneValue(\.appKeyboardActions, keyboardActions)
         .task {
             // Under `.endingSession` (#22) this timer renders fresh beneath
             // the blocking modal; the session-number fetch is a
@@ -183,30 +201,33 @@ struct TimerView: View {
     private var titleBlock: some View {
         VStack(spacing: DesignTokens.spacingXS) {
             Text(displayTitle)
-                .font(DesignTokens.titleFont)
-                .lineLimit(1)
+                .font(DesignTokens.sessionTitleFont)
+                .multilineTextAlignment(.center)
+                .lineLimit(3)
+                .accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, DesignTokens.spacingL)
-            // Project line — omitted entirely when nil (issue #20 criterion 1).
-            if let project = context.project {
-                Text(project.name)
-                    .font(DesignTokens.statusGroupFont)
+            if let location {
+                Text(location)
+                    .font(DesignTokens.sessionSupportingFont)
                     .foregroundStyle(.secondary)
             }
         }
     }
 
-    /// Category chips — hidden when empty; the same token pair the task
-    /// rows use (`chipFont`/`chipBackground`).
-    private var categoryChips: some View {
-        HStack(spacing: DesignTokens.spacingXS) {
-            ForEach(context.categories, id: \.name) { category in
-                Text(category.name)
-                    .font(DesignTokens.chipFont)
-                    .padding(.horizontal, DesignTokens.spacingS)
-                    .padding(.vertical, DesignTokens.spacingXS)
-                    .background(DesignTokens.chipBackground)
-                    .cornerRadius(DesignTokens.cornerRadius)
-            }
+    private var location: String? {
+        guard let row = OutlineRowID.vaultTarget(context.taskID, in: model.tasks),
+              let (root, _) = row.item(in: model.tasks) else { return context.project?.name }
+        let catalog = TaskWorkspaceCatalog(tasks: model.tasks, hierarchy: model.taskHierarchy)
+        switch catalog.membershipByTaskID[root.id] {
+        case .space(let id):
+            return catalog.spaces.first { $0.id == id }?.name
+        case .project(let id, let space):
+            let location = space.flatMap { id in catalog.spaces.first { $0.id == id }?.name }
+            return [location, catalog.projectNames[id]].compactMap { $0 }.joined(separator: " / ")
+        case .unassigned:
+            return nil
+        case .unresolved, nil:
+            return context.project?.name
         }
     }
 
@@ -215,11 +236,11 @@ struct TimerView: View {
     @ViewBuilder
     private func ringBlock(diameter: CGFloat) -> some View {
         let state = displayState()
-        VStack(spacing: DesignTokens.spacingM) {
+        VStack(spacing: 8) {
             ZStack {
                 // Track.
                 Circle()
-                    .stroke(DesignTokens.divider, lineWidth: DesignTokens.ringLineWidth)
+                    .strokeBorder(DesignTokens.divider, lineWidth: SessionRingLayout.lineWidth)
                 // Remaining arc: from the clamped progress offset to 1 — the
                 // ring shrinks as time passes (issue #20 criterion 2). At
                 // expiry the geometry swaps to the FULL circle (0→1) so the
@@ -233,29 +254,37 @@ struct TimerView: View {
                             ? DesignTokens.focusRingCompleted
                             : DesignTokens.focusRing,
                         style: StrokeStyle(
-                            lineWidth: DesignTokens.ringLineWidth, lineCap: .round))
+                            lineWidth: SessionRingLayout.lineWidth, lineCap: .round))
                     .rotationEffect(.degrees(-90))
+                    .padding(SessionRingLayout.lineWidth / 2)
                     // Paused is visible subtly (engineer's choice, calm per
                     // §21): the arc dims; the countdown dims with it below.
                     .opacity(state.isPaused ? DesignTokens.pausedArcOpacity : 1)
                     .animation(DesignTokens.ringTickAnimation, value: state.ringArc)
                     .animation(DesignTokens.stateAnimation, value: state.isPaused)
                 Text(state.countdownText)
-                    .font(.system(
-                        size: diameter * 0.18, weight: .thin, design: .monospaced))
-                    .monospacedDigit()
+                    .font(DesignTokens.sessionCountdownFont(diameter * 0.19))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.45)
+                    .padding(.horizontal, 14)
                     .opacity(state.isPaused ? DesignTokens.pausedTextOpacity : 1)
                     .animation(DesignTokens.stateAnimation, value: state.isPaused)
             }
             .frame(width: diameter, height: diameter)
-            // Estimated finish time under the ring; omitted at expiry
-            // (engineer's choice, documented in the type documentation).
-            if !state.isExpired, let eta = etaText(for: state) {
-                Text("Ends at \(eta)")
-                    .font(DesignTokens.annotationFont)
-                    .foregroundStyle(.secondary)
+            if state.isExpired {
+                timerCaption("Focus time finished")
+            } else if state.isPaused {
+                timerCaption("Paused")
+            } else if let eta = etaText(for: state) {
+                timerCaption("Ends at \(eta)")
             }
         }
+    }
+
+    private func timerCaption(_ title: String) -> some View {
+        Text(title)
+            .font(WorkspaceTypography.font(12))
+            .foregroundStyle(.secondary)
     }
 
     private var controls: some View {
@@ -278,13 +307,12 @@ struct TimerView: View {
             Button(displayState().isPaused ? "Resume" : "Pause") { togglePause() }
                 .buttonStyle(.bordered)
             Button("End Session", role: .destructive) {
-                if model.beginEndSessionConfirmation() {
-                    showsEndConfirmation = true
-                }
+                requestEndSession()
             }
             .buttonStyle(.bordered)
         }
-        .padding(.bottom, DesignTokens.spacingL)
+        .controlSize(.regular)
+        .font(DesignTokens.sessionSupportingFont)
     }
 
     // MARK: - Display derivation (pure, through the passthroughs)
@@ -354,5 +382,13 @@ struct TimerView: View {
             // Documented graceful degradation (see above): omit the line.
             model.recordSessionNumberToday(nil)
         }
+    }
+}
+
+enum SessionRingLayout {
+    static let lineWidth: CGFloat = 9
+
+    static func diameter(for size: CGSize) -> CGFloat {
+        max(1, min(480, size.width - 70, size.height * 0.60))
     }
 }

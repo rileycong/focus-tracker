@@ -211,6 +211,7 @@ extension TaskItem {
         var copy = self
         if ids.contains(copy.id) {
             copy.status = newStatus
+            if newStatus != .done { copy.completedAt = nil }
         }
         copy.subtasks = copy.subtasks.applying(status: newStatus, to: ids)
         return copy
@@ -235,6 +236,7 @@ extension Array where Element == SubtaskItem {
         for index in copy.indices {
             if ids.contains(copy[index].id) {
                 copy[index].status = newStatus
+                if newStatus != .done { copy[index].completedAt = nil }
             }
             copy[index].children = copy[index].children.applying(
                 status: newStatus, to: ids)

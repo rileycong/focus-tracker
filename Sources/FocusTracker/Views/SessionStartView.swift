@@ -68,6 +68,7 @@ struct SessionStartView: View {
     /// The inventory snapshot to pick from (`AppModel.tasks` at presentation
     /// time — the sheet is short-lived; no live sync needed).
     let tasks: [TaskItem]
+    let catalog: TaskWorkspaceCatalog?
     /// The category combobox's suggestion list (#16 pattern:
     /// `TaskFormState.knownCategoryNames(in:)`, gathered by `TasksView`).
     let knownCategoryNames: [String]
@@ -91,12 +92,9 @@ struct SessionStartView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var mode: Mode = .pick
     @State private var query = ""
-    /// The picker's selection (issue #42): SEEDED at construction through
-    /// `initialSelectedTargetID(requesting:in:)` — the eligibility-filtered
-    /// pre-selection — so every fresh presentation derives it from the
-    /// inputs the caller passes; the row buttons are the only later
-    /// writers.
-    @State private var selectedTargetID: UUID?
+    @State private var selectedRow: OutlineRowID?
+    @State private var collapsedRows: Set<OutlineRowID> = []
+    @FocusState private var pickerFocused: Bool
     /// The ad-hoc form state — #16's `TaskFormState` reused wholesale: only
     /// the title and category fields are exposed (PRD §8.6: "no other
     /// fields — optional metadata is added later via the normal forms"), and
@@ -108,34 +106,10 @@ struct SessionStartView: View {
 
     // MARK: - Init
 
-    /// Issue #42: the pre-selection is the picker's INITIAL `@State`, seeded
-    /// here at construction from the caller's request and the presented
-    /// inventory snapshot through the pure
-    /// `initialSelectedTargetID(requesting:in:)` — NOT assigned in
-    /// `onAppear`.
-    ///
-    /// **Root cause this fixes (user report, #42):** the sheet used to
-    /// assign `selectedTargetID` in an `onAppear` guarded by
-    /// `if selectedTargetID == nil`, which silently assumed every
-    /// presentation delivers `onAppear` with fresh, nil state. On the
-    /// phase-driven presentation (`.breakActive → .sessionStart`) that
-    /// assumption broke for a RE-presented sheet — post-break, after an
-    /// earlier session-start presentation in the same app run: the
-    /// re-presented sheet could start with retained `@State` (a stale
-    /// non-nil `selectedTargetID` makes the guard skip the assignment) or,
-    /// on the unfocused-alarm focus-back path, skip `onAppear` entirely
-    /// (the phase swap lands inside the `didBecomeActive` transaction, so
-    /// the sheet presents mid-activation) — either way the still-eligible
-    /// previous task never pre-selected. Seeding the initial state here
-    /// makes every fresh presentation derive the selection from the
-    /// CURRENT model state at construction, which always runs for a new
-    /// presentation, independent of appear timing or retained state. The
-    /// eligibility rule itself is unchanged (#34/#41 as-is), so the
-    /// no-preselection cases (Done/Blocked/Dropped, hidden ancestor,
-    /// absent ID, no request) keep leaving the picker unselected by
-    /// design.
+    /// Seed each presentation from the caller's eligible target, including after a break.
     init(
         tasks: [TaskItem],
+        catalog: TaskWorkspaceCatalog? = nil,
         knownCategoryNames: [String],
         preselectedTargetID: UUID?,
         onStart: @escaping (UUID, TimeInterval) async throws
@@ -145,29 +119,28 @@ struct SessionStartView: View {
         onCancel: (() -> Void)? = nil
     ) {
         self.tasks = tasks
+        self.catalog = catalog
         self.knownCategoryNames = knownCategoryNames
         self.preselectedTargetID = preselectedTargetID
         self.onStart = onStart
         self.onStartAdHoc = onStartAdHoc
         self.onCancel = onCancel
-        _selectedTargetID = State(
-            initialValue: Self.initialSelectedTargetID(
-                requesting: preselectedTargetID, in: tasks))
+        let initialID = Self.initialSelectedTargetID(requesting: preselectedTargetID, in: tasks)
+        _selectedRow = State(initialValue: initialID.flatMap { OutlineRowID.vaultTarget($0, in: tasks) })
     }
 
     // MARK: - Derived state
 
-    private var eligibleTargets: [SessionStartTarget] {
-        SessionStartPicker.eligibleTargets(in: tasks)
+    private var selectedTargetID: UUID? {
+        guard let selectedRow, let id = selectedRow.itemID,
+              pickerRows.contains(where: { $0.id == selectedRow }),
+              OutlineRowID.vaultTarget(id, in: tasks) == selectedRow,
+              selectedRow.item(in: tasks) != nil else { return nil }
+        return id
     }
 
-    private var sections: [SessionStartSection] {
-        SessionStartPicker.sections(
-            from: eligibleTargets.filter { SessionStartPicker.matches($0, query: query) })
-    }
-
-    private var selectedTarget: SessionStartTarget? {
-        eligibleTargets.first { $0.id == selectedTargetID }
+    private var pickerRows: [SessionPickerRow] {
+        SessionPickerRow.visibleRows(in: tasks, query: query, collapsed: collapsedRows, catalog: catalog)
     }
 
     /// The parsed duration in minutes (nil = invalid — Start disabled).
@@ -178,7 +151,7 @@ struct SessionStartView: View {
     private var canStart: Bool {
         guard !isStarting, durationMinutes != nil else { return false }
         switch mode {
-        case .pick: return selectedTarget != nil
+        case .pick: return selectedTargetID != nil
         case .create: return adHoc.isValid
         }
     }
@@ -192,211 +165,186 @@ struct SessionStartView: View {
     // MARK: - Body
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Start Session")
+                .font(WorkspaceTypography.font(21, emphasized: true))
+                .accessibilityAddTraits(.isHeader)
             Picker("Start mode", selection: $mode) {
                 Text("Pick a task").tag(Mode.pick)
                 Text("New ad-hoc task").tag(Mode.create)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .padding(DesignTokens.spacingM)
 
             switch mode {
-            case .pick:
-                pickerSection
-            case .create:
-                adHocSection
+            case .pick: pickerSection
+            case .create: adHocSection
             }
 
             Divider()
             footer
         }
-        .frame(width: 460, height: 500)
+        .font(WorkspaceTypography.font(14))
+        .controlSize(.regular)
+        .padding(22)
+        .frame(width: 520, height: 520)
         .background(DesignTokens.background)
+        .defaultFocus($pickerFocused, true)
+        .task {
+            await Task.yield()
+            if mode == .pick { pickerFocused = true }
+        }
     }
 
     // MARK: - Mode (a): the eligible picker
 
     private var pickerSection: some View {
         VStack(alignment: .leading, spacing: 0) {
-            TextField("Search tasks…", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .padding(.horizontal, DesignTokens.spacingM)
-                .padding(.bottom, DesignTokens.spacingS)
-            if sections.isEmpty {
+            HStack(spacing: DesignTokens.spacingS) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                TextField("Search tasks", text: $query)
+                    .textFieldStyle(.plain)
+                    .accessibilityIdentifier("session.search")
+            }
+            .font(WorkspaceTypography.font(14))
+            .padding(DesignTokens.spacingS)
+            .background(DesignTokens.workspaceSidebar, in: RoundedRectangle(cornerRadius: DesignTokens.cornerRadius))
+            .overlay {
+                RoundedRectangle(cornerRadius: DesignTokens.cornerRadius)
+                    .strokeBorder(DesignTokens.divider)
+                    .allowsHitTesting(false)
+            }
+            .padding(.bottom, 8)
+            if pickerRows.isEmpty {
                 ContentUnavailableView(
-                    "No eligible tasks",
-                    systemImage: "tray",
-                    description: Text(
-                        "To Do or In Progress tasks and subtasks can be started. "
-                            + "Subtasks under a Done, Dropped or Blocked parent are "
-                            + "hidden — reveal the parent in the Tasks view with "
-                            + "“Show completed/dropped”. Or create an ad-hoc task "
-                            + "instead."))
+                    query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? "No eligible tasks" : "No matching tasks",
+                    systemImage: "magnifyingglass")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(sections) { section in
-                            sectionHeader(section)
-                            ForEach(section.groups) { group in
-                                groupHeader(group)
-                                ForEach(group.targets) { target in
-                                    targetRow(target)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            let rows = pickerRows
+                            ForEach(rows) { row in
+                                if case .project = row.id, row.id != rows.first?.id {
+                                    Rectangle()
+                                        .fill(DesignTokens.divider)
+                                        .frame(height: 1)
+                                        .padding(.vertical, DesignTokens.spacingS)
                                 }
-                            }
-                            if section.id != sections.last?.id {
-                                Rectangle()
-                                    .fill(DesignTokens.divider)
-                                    .frame(height: 1)
-                                    .padding(.vertical, DesignTokens.spacingS)
+                                pickerRow(row)
                             }
                         }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
                     }
-                    .padding(.horizontal, DesignTokens.spacingM)
-                    .padding(.bottom, DesignTokens.spacingM)
+                    .outlineKeyboard(focused: $pickerFocused) { key in
+                        switch KeyboardOutline(rows: pickerRows.map(\.outline)).move(key, from: selectedRow) {
+                        case .select(let id): selectedRow = id
+                        case .expand(let id, let expanded): setPickerExpansion(id, expanded: expanded)
+                        case nil: break
+                        }
+                    }
+                    .onChange(of: selectedRow, initial: true) { _, id in
+                        if let id { proxy.scrollTo(id) }
+                    }
                 }
             }
         }
-    }
-
-    private func sectionHeader(_ section: SessionStartSection) -> some View {
-        HStack {
-            Text(section.displayName)
-                .font(DesignTokens.selectorProjectTitleFont)
-            Spacer()
-            Text("\(section.totalCount)")
-                .font(DesignTokens.tasksMetadataFont)
-                .foregroundStyle(.secondary)
+        .onChange(of: query) { _, _ in
+            collapsedRows.removeAll()
+            reconcilePickerSelection()
         }
-        .padding(.vertical, DesignTokens.spacingS)
+        .onChange(of: tasks) { _, _ in reconcilePickerSelection() }
     }
 
-    private func groupHeader(_ group: SessionStartGroup) -> some View {
+    private func pickerRow(_ row: SessionPickerRow) -> some View {
         HStack(spacing: DesignTokens.spacingS) {
-            Circle()
-                .fill(DesignTokens.statusColor(group.status))
-                .frame(
-                    width: DesignTokens.tasksStatusDotSize,
-                    height: DesignTokens.tasksStatusDotSize)
-            Text(group.status.rawValue)
-                .font(DesignTokens.selectorStatusTitleFont)
-            Spacer()
-            Text("\(group.targets.count)")
-                .font(DesignTokens.tasksMetadataFont)
-                .foregroundStyle(.secondary)
+            if let expanded = row.outline.isExpanded {
+                Button {
+                    setPickerExpansion(row.id, expanded: !expanded)
+                    selectedRow = row.id
+                    pickerFocused = true
+                } label: {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: DesignTokens.tasksChevronIconSize, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(expanded ? "Collapse" : "Expand") \(row.title)")
+            }
+            Button {
+                selectedRow = row.id
+                pickerFocused = true
+            } label: {
+                HStack(spacing: DesignTokens.spacingS) {
+                    if let status = row.status {
+                        Circle()
+                            .fill(DesignTokens.statusColor(status))
+                            .frame(width: DesignTokens.tasksStatusDotSize, height: DesignTokens.tasksStatusDotSize)
+                            .accessibilityLabel(status.rawValue)
+                    }
+                    Text(row.title)
+                        .font(row.font)
+                        .lineLimit(1)
+                    Spacer(minLength: DesignTokens.spacingS)
+                    if let count = row.count {
+                        Text("\(count)")
+                            .font(DesignTokens.tasksMetadataFont)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(selectedRow == row.id ? .isSelected : [])
         }
-        .padding(.vertical, DesignTokens.spacingXS)
-        .padding(.leading, DesignTokens.pickerStatusIndent)
+        .padding(.vertical, row.target == nil ? DesignTokens.spacingS : DesignTokens.tasksRowVerticalPadding)
+        .padding(.horizontal, DesignTokens.spacingS)
+        .outlineSelection(row.id, selection: selectedRow, focused: pickerFocused)
+        .padding(.leading, row.indent)
     }
 
-    private func targetRow(_ target: SessionStartTarget) -> some View {
-        Button {
-            selectedTargetID = target.id
-        } label: {
-            HStack(spacing: DesignTokens.spacingS) {
-                Circle()
-                    .fill(DesignTokens.statusColor(target.status))
-                    .frame(
-                        width: DesignTokens.tasksStatusDotSize,
-                        height: DesignTokens.tasksStatusDotSize)
-                    .accessibilityLabel(Text(target.status.rawValue))
-                // #40 amendment 2: picker rows are title-only — the indent
-                // ladder carries the hierarchy in the narrow sheet. (The
-                // subtask parent-task subtitle was removed here ONLY; the
-                // model's `parentTaskTitle` stays, e.g. for search.)
-                Text(target.title)
-                    .font(
-                        target.isTask
-                            ? DesignTokens.selectorParentTaskTitleFont
-                            : DesignTokens.selectorSubtaskTitleFont)
-                    .foregroundStyle(target.isTask ? Color.primary : Color.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: DesignTokens.spacingM)
-            }
-            .padding(.vertical, DesignTokens.tasksRowVerticalPadding)
-            .padding(.horizontal, DesignTokens.spacingS)
-            .background(
-                selectedTargetID == target.id
-                    ? DesignTokens.selectionBackground : Color.clear)
-            .cornerRadius(DesignTokens.cornerRadius)
-            .contentShape(Rectangle())
+    private func setPickerExpansion(_ id: OutlineRowID, expanded: Bool) {
+        if expanded { collapsedRows.remove(id) }
+        else { collapsedRows.insert(id) }
+        reconcilePickerSelection(fallback: id)
+    }
+
+    private func reconcilePickerSelection(fallback: OutlineRowID? = nil) {
+        if let selectedRow, !pickerRows.contains(where: { $0.id == selectedRow }) {
+            self.selectedRow = fallback
         }
-        .buttonStyle(.plain)
-        .padding(.leading, DesignTokens.pickerTaskIndent(depth: target.depth))
-        .accessibilityAddTraits(
-            selectedTargetID == target.id ? AccessibilityTraits.isSelected : [])
     }
 
     // MARK: - Mode (b): the ad-hoc task
 
-    /// Mode (b)'s form (#40 amendments 3 + 4): the entry fields sit right
-    /// under the segmented picker — separated by the dedicated
-    /// `adHocPickerToFieldsSpacing` break (amendment 4, on top of the
-    /// picker's own padding) — and the leftover height of the fixed
-    /// 460×500 sheet distributes as two equal flexible gaps around the
-    /// explanatory footnote, so the footnote/duration territory fills the
-    /// lower half instead of pooling as dead space under the fields.
-    ///
-    /// Mechanism: a plain VStack inside a ScrollView whose content declares
-    /// a `minHeight:` of the measured height — the standard SwiftUI pattern
-    /// that lets flexible `Spacer`s expand to exactly the leftover height
-    /// while keeping the amendment-2 no-clipping guarantee: the gaps
-    /// collapse to their `adHocFormSectionSpacing` floor first, and only a
-    /// genuinely overflowing chip count scrolls (the amendment-2 Form
-    /// sections backed the same scroll behavior). The field row paddings of
-    /// amendment 2 are superseded by this distribution — the fields keep
-    /// their approved `.controlSize(.large)` plus the amendment-4
-    /// `adHocFieldFont` (one step above body), the 8 pt category↔chips hug,
-    /// the 20 pt side inset, and chips scaled to stay coherent
-    /// (`adHocChipFont`/`adHocChipRemoveIconSize`); the footnote's 8 pt
-    /// vertical padding grows into the surrounding flexible gaps. Styling
-    /// only: `categoryField`'s keyboard/commit logic is untouched.
     private var adHocSection: some View {
-        GeometryReader { geometry in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    VStack(
-                        alignment: .leading,
-                        spacing: DesignTokens.adHocFormFieldSpacing
-                    ) {
-                        TextField("Title", text: $adHoc.title)
-                            .font(DesignTokens.adHocFieldFont)
-                            .controlSize(.large)
-                        VStack(alignment: .leading, spacing: DesignTokens.spacingS) {
-                            categoryField
-                            if !adHoc.categoryNames.isEmpty {
-                                categoryChips
-                            }
-                        }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                TextField("Title", text: $adHoc.title)
+                    .textFieldStyle(.roundedBorder)
+                VStack(alignment: .leading, spacing: DesignTokens.spacingS) {
+                    categoryField
+                    if !adHoc.categoryNames.isEmpty {
+                        categoryChips
                     }
-                    .padding(.top, DesignTokens.adHocPickerToFieldsSpacing)
-                    .padding(.horizontal, DesignTokens.spacingL)
-                    Spacer(minLength: DesignTokens.adHocFormSectionSpacing)
-                    Text(
-                        "Title and at least one category (PRD §8.6). The task is "
-                            + "created In Progress in the vault; add the optional "
-                            + "details later through the task's Edit form.")
-                        .font(DesignTokens.annotationFont)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, DesignTokens.spacingL)
-                    Spacer(minLength: DesignTokens.adHocFormSectionSpacing)
                 }
-                .frame(minHeight: geometry.size.height, alignment: .top)
             }
+            .padding(.vertical, 3)
         }
     }
 
     /// The #16 category combobox pattern, compact: Enter commits the whole
     /// draft, commas commit complete segments, and the menu offers the
-    /// inventory's known names not yet committed. The field and its
-    /// suggestion-menu chevron share the amendment-4 `adHocFieldFont` so
-    /// the row reads as one scaled control.
+    /// inventory's known names not yet committed.
     private var categoryField: some View {
         HStack(spacing: DesignTokens.spacingS) {
             TextField("Category (Enter or comma to add)", text: $adHoc.categoryDraft)
-                .font(DesignTokens.adHocFieldFont)
-                .controlSize(.large)
+                .textFieldStyle(.roundedBorder)
                 .onSubmit { adHoc.commitWholeDraft() }
                 .onChange(of: adHoc.categoryDraft) { _, _ in
                     adHoc.commitCompletedCategorySegments()
@@ -436,12 +384,18 @@ struct SessionStartView: View {
             }
             HStack {
                 HStack(spacing: DesignTokens.spacingXS) {
-                    Text("Duration (min):")
-                        .font(DesignTokens.annotationFont)
+                    Text("Duration")
+                        .font(WorkspaceTypography.font(13))
                         .foregroundStyle(.secondary)
                     TextField("25", text: $durationText)
-                        .frame(width: 56)
+                        .frame(width: 52)
                         .multilineTextAlignment(.trailing)
+                        .monospacedDigit()
+                        .accessibilityLabel("Duration (min)")
+                    Text("min")
+                        .font(WorkspaceTypography.font(13))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                 }
                 Spacer()
                 Button("Cancel") {
@@ -462,17 +416,19 @@ struct SessionStartView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(DesignTokens.focusRing.opacity(0.70))
+                .keyboardShortcut(.defaultAction)
                 .disabled(!canStart)
             }
         }
-        .padding(.horizontal, DesignTokens.spacingL)
-        .padding(.vertical, DesignTokens.spacingM)
     }
 
     // MARK: - Actions
 
     private func start() {
-        guard let minutes = durationMinutes, !isStarting else { return }
+        guard canStart, let minutes = durationMinutes else { return }
+        let selectedID = selectedTargetID
+        let startMode = mode
         let seconds = TimeInterval(minutes) * 60
         isStarting = true
         inlineMessage = nil
@@ -481,13 +437,13 @@ struct SessionStartView: View {
         Task {
             do {
                 let outcome: AppModel.SessionStartOutcome
-                switch mode {
+                switch startMode {
                 case .pick:
-                    guard let target = selectedTarget else {
+                    guard let selectedID else {
                         isStarting = false
                         return
                     }
-                    outcome = try await onStart(target.id, seconds)
+                    outcome = try await onStart(selectedID, seconds)
                 case .create:
                     outcome = try await onStartAdHoc(adHocTitle, adHocCategories, seconds)
                 }
@@ -548,6 +504,8 @@ struct SessionStartView: View {
     /// open and shows the reason — never an alert storm, #19).
     static func refusalMessage(_ refusal: AppModel.SessionStartRefusal) -> String {
         switch refusal {
+        case .manualSessionUnresolved:
+            return "Finish or close Log Past Session before starting a session."
         case .sessionAlreadyActive:
             return "A session is already running."
         case .sessionEndingUnresolved:

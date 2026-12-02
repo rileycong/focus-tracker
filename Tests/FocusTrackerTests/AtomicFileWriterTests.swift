@@ -434,7 +434,7 @@ final class AtomicFileWriterTests: XCTestCase {
         let (frontmatter, originalBody) = try FrontmatterCodec.split(originalText)
         let task = try FrontmatterCodec.decodeTask(frontmatter: frontmatter)
 
-        let serialized = Data(FrontmatterCodec.encode(task: task, body: originalBody).utf8)
+        let serialized = try Data(FrontmatterCodec.encode(task: task, body: originalBody).utf8)
         let target = root.appendingPathComponent("Plan Q4 roadmap.md")
         try writer.write(serialized, to: target)
 

@@ -18,9 +18,8 @@ private let aerospaceFloatingLogger = Logger(
 ///   `aerospace list-windows --all --format '%{window-id} %{app-bundle-id}'`
 ///   emits one `"<window-id> <bundle-id>"` line per window; bundle ids
 ///   contain no spaces, so the first token is the id and the remainder the
-///   bundle id. We match the line whose bundle id equals our own (the app
-///   is single-window, so at most one line can match; the first match wins
-///   defensively).
+///   bundle id. Match the attached main window's AppKit window number
+///   and its bundle id. Sheets can temporarily share the bundle id.
 /// - Enter compact — `aerospace layout --window-id <id> floating`.
 /// - Restore full — `aerospace layout --window-id <id> tiling`
 ///   (`layout` takes its flags BEFORE the positional target on
@@ -57,12 +56,12 @@ enum AeroSpaceCLI {
 
     /// Parses `list-windows` output in the pinned format: returns the
     /// window id of the first `"<window-id> <bundle-id>"` line whose
-    /// bundle id equals `bundleID`, or nil when no line matches or every
-    /// candidate is unparsable (non-numeric id, single-token line, ...).
+    /// bundle id equals `bundleID` and whose id matches the supplied window
+    /// number, when set. Returns nil if no valid line matches.
     /// Lines are split on `isNewline` (not the "\n" character: Swift
     /// clusters CRLF into ONE character, which `split(separator:)` would
     /// never match) and trimmed, so CR/LF/CRLF endings all parse.
-    static func parseWindowID(_ output: String, bundleID: String) -> Int? {
+    static func parseWindowID(_ output: String, bundleID: String, windowNumber: Int? = nil) -> Int? {
         for rawLine in output.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let separator = line.firstIndex(where: { $0 == " " || $0 == "\t" }) else {
@@ -71,7 +70,7 @@ enum AeroSpaceCLI {
             let idToken = line[..<separator]
             let bundleToken = line[line.index(after: separator)...]
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if let windowID = Int(idToken), bundleToken == bundleID {
+            if let windowID = Int(idToken), bundleToken == bundleID, windowNumber == nil || windowNumber == windowID {
                 return windowID
             }
         }
@@ -282,13 +281,13 @@ protocol CompactWindowFloating: AnyObject {
     ///     window → `false`). Always fires, exactly once, within the
     ///     pinned per-invocation deadline.
     func float(
-        bundleID: String, completion: @escaping @MainActor @Sendable (Bool) -> Void)
+        bundleID: String, windowNumber: Int, completion: @escaping @MainActor @Sendable (Bool) -> Void)
 
     /// Returns our window to the AeroSpace tiling tree.
     /// - Parameters:
     ///   - completion: Same contract as `float`.
     func tile(
-        bundleID: String, completion: @escaping @MainActor @Sendable (Bool) -> Void)
+        bundleID: String, windowNumber: Int, completion: @escaping @MainActor @Sendable (Bool) -> Void)
 }
 
 /// The production seam (issue #44): shells out through the pinned
@@ -297,11 +296,9 @@ protocol CompactWindowFloating: AnyObject {
 ///
 /// Every request is async best-effort fire-and-forget (detached at
 /// utility priority): the calling edge returns immediately and the window
-/// transition NEVER waits on aerospace. The window id is re-resolved on
-/// EVERY transition (engineer's choice, documented: no id caching — the
-/// commands are cheap, and a fresh resolve survives AeroSpace restarts
-/// and window re-creation alike; the #37 same-window invariant would
-/// permit caching, but nothing is gained by it).
+/// transition NEVER waits on aerospace. Each transition checks that
+/// AeroSpace sees the attached AppKit window and that it belongs to this
+/// bundle. A sheet or another instance can share the bundle id.
 ///
 /// The completion (issue #44 amendment 2) is delivered on the main actor
 /// as soon as the whole flow resolves — success OR any degradation — so
@@ -312,7 +309,7 @@ protocol CompactWindowFloating: AnyObject {
 /// (criterion 2) plus a `false` completion: binary absent (unresolvable executable / launch
 /// ENOENT); non-zero exit (this also detects "AeroSpace not running");
 /// the pinned 2 s deadline; unparsable `list-windows` output; no matching
-/// bundle-id line. If floating failed, a later tile is still attempted
+/// window-number and bundle-id pair. If floating failed, a later tile is still attempted
 /// and no-ops the same way — the window's AeroSpace state may be left
 /// as-was (the documented acceptable degraded state).
 @MainActor
@@ -335,20 +332,21 @@ final class AeroSpaceCompactWindowFloating: CompactWindowFloating {
     }
 
     func float(
-        bundleID: String, completion: @escaping @MainActor @Sendable (Bool) -> Void
+        bundleID: String, windowNumber: Int, completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
-        scheduleRequest(floating: true, bundleID: bundleID, completion: completion)
+        scheduleRequest(floating: true, bundleID: bundleID, windowNumber: windowNumber, completion: completion)
     }
 
     func tile(
-        bundleID: String, completion: @escaping @MainActor @Sendable (Bool) -> Void
+        bundleID: String, windowNumber: Int, completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
-        scheduleRequest(floating: false, bundleID: bundleID, completion: completion)
+        scheduleRequest(floating: false, bundleID: bundleID, windowNumber: windowNumber, completion: completion)
     }
 
     private func scheduleRequest(
         floating: Bool,
         bundleID: String,
+        windowNumber: Int,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         // Only Sendable values cross into the detached flow (the runner
@@ -358,7 +356,7 @@ final class AeroSpaceCompactWindowFloating: CompactWindowFloating {
         let resolveExecutable = self.resolveExecutable
         scheduler.schedule {
             let succeeded = await Self.run(
-                floating: floating, bundleID: bundleID,
+                floating: floating, bundleID: bundleID, windowNumber: windowNumber,
                 runner: runner, resolveExecutable: resolveExecutable)
             await MainActor.run { completion(succeeded) }
         }
@@ -370,6 +368,7 @@ final class AeroSpaceCompactWindowFloating: CompactWindowFloating {
     private static func run(
         floating: Bool,
         bundleID: String,
+        windowNumber: Int,
         runner: any AeroSpaceProcessRunning,
         resolveExecutable: @escaping @Sendable () -> URL?
     ) async -> Bool {
@@ -387,10 +386,10 @@ final class AeroSpaceCompactWindowFloating: CompactWindowFloating {
             return false
         }
         guard let windowID = AeroSpaceCLI.parseWindowID(
-            resolution.stdout, bundleID: bundleID)
+            resolution.stdout, bundleID: bundleID, windowNumber: windowNumber)
         else {
             aerospaceFloatingLogger.debug(
-                "AeroSpace: no \(bundleID, privacy: .public) window in list-windows output — no-op")
+                "AeroSpace: window \(windowNumber) for \(bundleID, privacy: .public) not in list-windows output — no-op")
             return false
         }
         let layout = await runner.run(

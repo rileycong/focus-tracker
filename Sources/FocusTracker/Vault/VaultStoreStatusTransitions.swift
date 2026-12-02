@@ -64,7 +64,35 @@ extension VaultStore {
     /// - Returns/-Throws: As documented on the extension.
     @discardableResult
     public func complete(_ id: UUID) throws -> StatusTransition.Outcome {
-        try transition(id, to: .done) { StatusTransition.complete(id, in: $0) }
+        let now = Date()
+        return try complete(id, at: now, now: now)
+    }
+
+    @discardableResult
+    public func complete(_ id: UUID, at completedAt: Date, now: Date) throws -> StatusTransition.Outcome {
+        let (tree, _) = try owningTree(for: id)
+        switch CompletionEvent.complete(id, in: tree, at: completedAt, now: now) {
+        case .applied(let updated, let statuses, _):
+            if !statuses.isEmpty { _ = try update(updated) }
+            return .transitioned(statuses)
+        case .invalidDate(let reason): throw VaultStoreError.invalidCompletionDate(reason: reason)
+        case .unknownID(let id): throw VaultStoreError.unknownTaskID(id)
+        case .refusedNotDone: return .refused(.alreadyDone) // complete never produces this case
+        }
+    }
+
+    @discardableResult
+    public func setCompletionDate(_ id: UUID, to completedAt: Date, now: Date) throws -> CompletionEvent.CorrectionOutcome {
+        let (tree, _) = try owningTree(for: id)
+        switch CompletionEvent.correct(id, in: tree, to: completedAt, now: now) {
+        case .applied(let updated, _, let timestamps):
+            guard !timestamps.isEmpty else { return .unchanged(id) }
+            _ = try update(updated)
+            return .changed(id)
+        case .refusedNotDone(let id, let status): return .refusedNotDone(id: id, status: status)
+        case .unknownID(let id): throw VaultStoreError.unknownTaskID(id)
+        case .invalidDate(let reason): throw VaultStoreError.invalidCompletionDate(reason: reason)
+        }
     }
 
     /// Unblocks the task or subtask: `Blocked` → `To Do`, only via this

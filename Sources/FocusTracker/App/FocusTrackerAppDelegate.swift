@@ -11,6 +11,7 @@ import AppKit
 /// SIGKILL/force-quit skips it (the documented honest-loss posture, #27).
 @MainActor
 final class FocusTrackerAppDelegate: NSObject, NSApplicationDelegate {
+    var alarmCleanup: () -> Void = {}
     var snapshotSave: () -> Void = {}
 
     /// The #49 quit flush (the sync coordinator's debounced writes pushed
@@ -18,6 +19,7 @@ final class FocusTrackerAppDelegate: NSObject, NSApplicationDelegate {
     var terminationFlush: () -> Void = {}
 
     func applicationWillTerminate(_ notification: Notification) {
+        alarmCleanup()
         snapshotSave()
         terminationFlush()
     }
