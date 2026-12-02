@@ -115,22 +115,7 @@ struct MiniTimerView: View {
         .expiryAlarmShake(isActive: model.isExpiryAlarmActive)
         .background(containerSizeProbe)
         .background(miniBackground)
-        .confirmationDialog(
-            "End this session?",
-            isPresented: $showsEndConfirmation,
-            titleVisibility: .visible
-        ) {
-            // The same `AppModel` path the full timer's End control calls
-            // (issue #22): on confirm the phase enters `.endingSession` and
-            // the sync restores normal main-window presentation with
-            // the end-of-session modal over the timer.
-            Button("End Session", role: .destructive, action: endSession)
-            Button("Cancel", role: .cancel) { model.cancelEndSessionConfirmation() }
-        } message: {
-            Text(
-                "The session ends now. A short wrap-up form opens before the app returns to the tasks."
-            )
-        }
+        .endSessionConfirmation(isPresented: $showsEndConfirmation, model: model)
         .focusedSceneValue(\.appKeyboardActions, keyboardActions)
         .task {
             // The #33 expiry watch (issue #33): the same ~1 s idempotent
@@ -283,17 +268,6 @@ struct MiniTimerView: View {
         } else {
             try? model.pauseSession()
         }
-    }
-
-    /// The confirm-End handler (issue #22): the SAME `AppModel` path the
-    /// full timer's End control calls. Ends the engine, retains the result
-    /// and enters `.endingSession` — the sync restores normal main-window
-    /// presentation with the end-of-session modal over it.
-    /// The engine refuses a second end by contract; that cannot arise from
-    /// the confirm, so the typed refusal is dropped here (house style).
-    private func endSession() {
-        guard model.isSessionActive else { return }
-        _ = try? model.endSession()
     }
 }
 

@@ -72,22 +72,19 @@ struct EndOfSessionModalView: View {
                     // The #27 escape hatch, offered alongside retry exactly
                     // while the append failure is surfaced: destructive,
                     // behind a typed confirmation (see `discard()`).
-                    Button("Discard session log…", role: .destructive) {
-                        showsDiscardConfirmation = true
-                    }
-                    .buttonStyle(.bordered)
-                    .confirmationDialog(
-                        "Discard this session's log?",
-                        isPresented: $showsDiscardConfirmation,
-                        titleVisibility: .visible
-                    ) {
-                        Button("Discard session log", role: .destructive, action: discard)
-                        Button("Keep editing", role: .cancel) {}
-                    } message: {
-                        Text(
-                            "The unsubmitted session exists only in memory — "
-                                + "discarding loses it permanently. Nothing is written to the vault.")
-                    }
+                    let showDiscard = { showsDiscardConfirmation = true }
+                    Button("Discard session log…", role: .destructive, action: showDiscard)
+                        .activateOnReturn(perform: showDiscard)
+                        .buttonStyle(.bordered)
+                        .modifier(SessionConfirmation(
+                            isPresented: $showsDiscardConfirmation,
+                            title: "Discard this session's log?",
+                            message: "The unsubmitted session exists only in memory — "
+                                + "discarding loses it permanently. Nothing is written to the vault.",
+                            confirmTitle: "Discard session log",
+                            cancelTitle: "Keep editing",
+                            onConfirm: discard
+                        ))
                 }
                 Spacer()
                 // Issue #29: the way back from the modal WITHOUT logging —
@@ -96,10 +93,12 @@ struct EndOfSessionModalView: View {
                 // controls use). Always enabled: Cancel is valid in every
                 // modal state, including a failed append.
                 Button("Back to Timer", action: cancel)
+                    .activateOnReturn(perform: cancel)
                     .accessibilityLabel("Cancel")
                     .buttonStyle(.bordered)
                     .keyboardShortcut(.cancelAction)
                 Button("Save session", action: submit)
+                    .activateOnReturn(perform: submit)
                     .buttonStyle(.borderedProminent)
                     .tint(DesignTokens.focusRing.opacity(0.65))
                     .disabled(!form.isSubmittable)
@@ -229,5 +228,106 @@ struct EndOfSessionModalView: View {
     private func discard() {
         submissionFailureText = nil
         model.discardEndOfSession()
+    }
+}
+
+/// macOS normally uses Space to click a focused button. In session windows,
+/// also accept plain Return on that button while preserving its other actions.
+private struct SessionReturnActivation: ViewModifier {
+    // macOS reports keypad Enter as U+0003, distinct from main-keyboard Return.
+    private static let activationKeys: Set<KeyEquivalent> = [.return, KeyEquivalent("\u{3}")]
+
+    @Environment(\.isEnabled) private var isEnabled
+    @FocusState private var isFocused: Bool
+    let focus: FocusState<Bool>.Binding?
+    let action: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .focused(focus ?? $isFocused)
+            .onKeyPress(keys: Self.activationKeys, phases: [.down, .repeat]) { press in
+                let modifiers = press.modifiers.intersection([.command, .shift, .option, .control])
+                guard isEnabled, focus?.wrappedValue ?? isFocused, modifiers.isEmpty else { return .ignored }
+                if press.phase == .down { action() }
+                return .handled
+            }
+    }
+}
+
+extension View {
+    func activateOnReturn(
+        focus: FocusState<Bool>.Binding? = nil,
+        perform action: @escaping () -> Void
+    ) -> some View {
+        modifier(SessionReturnActivation(focus: focus, action: action))
+    }
+
+    func endSessionConfirmation(isPresented: Binding<Bool>, model: AppModel) -> some View {
+        modifier(SessionConfirmation(
+            isPresented: isPresented,
+            title: "End this session?",
+            message: "The session ends now. A short wrap-up form opens before the app returns to the tasks.",
+            confirmTitle: "End Session",
+            onConfirm: {
+                guard model.isSessionActive else { return }
+                _ = try? model.endSession()
+            },
+            onCancel: model.cancelEndSessionConfirmation
+        ))
+    }
+}
+
+/// Use a sheet so both choices can handle Return with ordinary SwiftUI focus.
+private struct SessionConfirmation: ViewModifier {
+    @Binding var isPresented: Bool
+    let title: String
+    let message: String
+    let confirmTitle: String
+    var cancelTitle = "Cancel"
+    let onConfirm: () -> Void
+    var onCancel: () -> Void = {}
+
+    @State private var confirmed = false
+
+    func body(content: Content) -> some View {
+        content.sheet(isPresented: $isPresented, onDismiss: finish) {
+            VStack(alignment: .leading, spacing: DesignTokens.spacingM) {
+                Text(title)
+                    .font(WorkspaceTypography.font(21, emphasized: true))
+                    .accessibilityAddTraits(.isHeader)
+                Text(message)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer()
+                    Button(cancelTitle, role: .cancel, action: dismiss)
+                        .activateOnReturn(perform: dismiss)
+                        .keyboardShortcut(.cancelAction)
+                    Button(confirmTitle, role: .destructive, action: confirm)
+                        .activateOnReturn(perform: confirm)
+                }
+                .buttonStyle(.bordered)
+            }
+            .font(WorkspaceTypography.font(14))
+            .padding(DesignTokens.spacingL)
+            .frame(width: 320)
+            .background(DesignTokens.background)
+        }
+    }
+
+    private func dismiss() {
+        isPresented = false
+    }
+
+    private func confirm() {
+        confirmed = true
+        dismiss()
+    }
+
+    private func finish() {
+        // The End Session action presents the wrap-up sheet on the same window.
+        // Wait until AppKit has dismissed the confirmation before starting it.
+        let shouldConfirm = confirmed
+        confirmed = false
+        if shouldConfirm { onConfirm() } else { onCancel() }
     }
 }

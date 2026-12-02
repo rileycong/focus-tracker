@@ -150,18 +150,7 @@ struct TimerView: View {
             .expiryAlarmShake(isActive: model.isExpiryAlarmActive)
         }
         .background(DesignTokens.background)
-        .confirmationDialog(
-            "End this session?",
-            isPresented: $showsEndConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("End Session", role: .destructive, action: endSession)
-            Button("Cancel", role: .cancel) { model.cancelEndSessionConfirmation() }
-        } message: {
-            Text(
-                "The session ends now. A short wrap-up form opens before the app returns to the tasks."
-            )
-        }
+        .endSessionConfirmation(isPresented: $showsEndConfirmation, model: model)
         .focusedSceneValue(\.appKeyboardActions, keyboardActions)
         .task {
             // Under `.endingSession` (#22) this timer renders fresh beneath
@@ -347,18 +336,6 @@ struct TimerView: View {
         } else {
             try? model.pauseSession()
         }
-    }
-
-    /// The confirm-End handler (issue #22): the same `AppModel` path the
-    /// mini view's End control calls. Ends the engine, retains the result
-    /// and enters `.endingSession` — the app shell presents the
-    /// end-of-session modal over this timer; submission returns to Tasks.
-    /// The engine refuses a second end by contract; that cannot arise from
-    /// the confirm (it exists only on the active-session timer), so the
-    /// typed refusal is dropped here (not a user decision — house style).
-    private func endSession() {
-        guard model.isSessionActive else { return }
-        _ = try? model.endSession()
     }
 
     /// The pinned snapshot fetch (issue #20 criterion 1; lifted by #21 into

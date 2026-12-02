@@ -118,7 +118,6 @@ extension View {
     ) -> some View {
         focusable()
             .focused(focused)
-            .focusEffectDisabled()
             .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow],
                         phases: [.down, .repeat]) { press in
                 let modifiers = press.modifiers.intersection([.command, .shift, .option, .control])

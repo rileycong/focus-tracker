@@ -95,6 +95,9 @@ struct SessionStartView: View {
     @State private var selectedRow: OutlineRowID?
     @State private var collapsedRows: Set<OutlineRowID> = []
     @FocusState private var pickerFocused: Bool
+    @FocusState private var pickModeFocused: Bool
+    @FocusState private var createModeFocused: Bool
+    @FocusState private var cancelFocused: Bool
     /// The ad-hoc form state — #16's `TaskFormState` reused wholesale: only
     /// the title and category fields are exposed (PRD §8.6: "no other
     /// fields — optional metadata is added later via the normal forms"), and
@@ -169,12 +172,16 @@ struct SessionStartView: View {
             Text("Start Session")
                 .font(WorkspaceTypography.font(21, emphasized: true))
                 .accessibilityAddTraits(.isHeader)
-            Picker("Start mode", selection: $mode) {
-                Text("Pick a task").tag(Mode.pick)
-                Text("New ad-hoc task").tag(Mode.create)
+            HStack(spacing: DesignTokens.spacingXS) {
+                SessionChoiceChip(title: "Pick a task", selected: mode == .pick, keyboardFocus: $pickModeFocused) {
+                    mode = .pick
+                }
+                SessionChoiceChip(title: "New ad-hoc task", selected: mode == .create, keyboardFocus: $createModeFocused) {
+                    mode = .create
+                }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Start mode")
 
             switch mode {
             case .pick: pickerSection
@@ -248,6 +255,7 @@ struct SessionStartView: View {
                         case nil: break
                         }
                     }
+                    .focusEffectDisabled(selectedRow != nil)
                     .onChange(of: selectedRow, initial: true) { _, id in
                         if let id { proxy.scrollTo(id) }
                     }
@@ -274,6 +282,7 @@ struct SessionStartView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .focusable(false)
                 .accessibilityLabel("\(expanded ? "Collapse" : "Expand") \(row.title)")
             }
             Button {
@@ -300,6 +309,7 @@ struct SessionStartView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .focusable(false)
             .accessibilityAddTraits(selectedRow == row.id ? .isSelected : [])
         }
         .padding(.vertical, row.target == nil ? DesignTokens.spacingS : DesignTokens.tasksRowVerticalPadding)
@@ -398,13 +408,8 @@ struct SessionStartView: View {
                         .accessibilityHidden(true)
                 }
                 Spacer()
-                Button("Cancel") {
-                    // Issue #34: the phase-driven presentation routes
-                    // through the caller's onCancel (the phase owns the
-                    // presentation); the Tasks-presented sheet keeps the
-                    // plain dismiss.
-                    if let onCancel { onCancel() } else { dismiss() }
-                }
+                Button("Cancel", action: cancel)
+                    .activateOnReturn(focus: $cancelFocused, perform: cancel)
                     .keyboardShortcut(.cancelAction)
                 Button {
                     start()
@@ -417,13 +422,18 @@ struct SessionStartView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(DesignTokens.focusRing.opacity(0.70))
-                .keyboardShortcut(.defaultAction)
+                .keyboardShortcut(pickModeFocused || createModeFocused || cancelFocused ? nil : .defaultAction)
                 .disabled(!canStart)
             }
         }
     }
 
     // MARK: - Actions
+
+    private func cancel() {
+        // Phase-driven sheets route through the caller. Tasks sheets dismiss locally.
+        if let onCancel { onCancel() } else { dismiss() }
+    }
 
     private func start() {
         guard canStart, let minutes = durationMinutes else { return }

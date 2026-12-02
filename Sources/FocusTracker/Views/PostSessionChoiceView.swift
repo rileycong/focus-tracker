@@ -55,8 +55,10 @@ struct PostSessionChoiceView: View {
                     Divider()
                         .padding(.vertical, 18)
                     HStack(spacing: 10) {
-                        Button("Start Next Session") { model.chooseStartNextSession() }
-                        Button("Back to Tasks") { model.chooseBackToTasks() }
+                        Button("Start Next Session", action: model.chooseStartNextSession)
+                            .activateOnReturn(perform: model.chooseStartNextSession)
+                        Button("Back to Tasks", action: model.chooseBackToTasks)
+                            .activateOnReturn(perform: model.chooseBackToTasks)
                     }
                     .buttonStyle(.bordered)
                     if let failureText = breakStartFailure {
@@ -119,15 +121,18 @@ struct PostSessionChoiceView: View {
                     .accessibilityLabel("Custom break duration")
                     .accessibilityValue("\(breakMinutes) minutes")
             }
-            Button("Take Break") {
-                do {
-                    try model.takeBreak(duration: TimeInterval(breakMinutes) * 60)
-                } catch {
-                    breakStartFailure = String(describing: error)
-                }
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(DesignTokens.workspaceStatus(.inProgress).tint.opacity(0.65))
+            Button("Take Break", action: takeBreak)
+                .activateOnReturn(perform: takeBreak)
+                .buttonStyle(.borderedProminent)
+                .tint(DesignTokens.workspaceStatus(.inProgress).tint.opacity(0.65))
+        }
+    }
+
+    private func takeBreak() {
+        do {
+            try model.takeBreak(duration: TimeInterval(breakMinutes) * 60)
+        } catch {
+            breakStartFailure = String(describing: error)
         }
     }
 }
@@ -135,6 +140,7 @@ struct PostSessionChoiceView: View {
 struct SessionChoiceChip: View {
     let title: String
     let selected: Bool
+    var keyboardFocus: FocusState<Bool>.Binding? = nil
     let action: () -> Void
 
     var body: some View {
@@ -146,6 +152,7 @@ struct SessionChoiceChip: View {
                             in: RoundedRectangle(cornerRadius: 5))
         }
         .buttonStyle(.plain)
+        .activateOnReturn(focus: keyboardFocus, perform: action)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
