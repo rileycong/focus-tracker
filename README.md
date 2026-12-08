@@ -127,6 +127,10 @@ Click **Start Session** to pick a task or create an ad-hoc task. For an
 eligible task, open its detail view and choose **Start Focus**. Set a duration
 and click **Start**.
 
+In the task picker, use the arrow keys to choose a task and Tab or Shift-Tab
+to move between controls. Press Return or keypad Enter to switch to the focused
+start mode or activate a focused choice when finishing a session.
+
 To record work that already happened, select a task or subtask and choose
 **Session → Log Past Session…**. Enter the start and finish times, choose
 whether you completed the task, add focus and energy ratings, and click
